@@ -415,17 +415,21 @@ class Bot:
     async def quota(self):
         async with self.control_lock:
             snapshot = await self.codex.quota()
-            state, changes = limits.update(self.s.get("quota", {}), snapshot, now())
-            if self.home and not self.control_missing():
+            checked_at = now()
+            state, changes, received = limits.read_snapshot(self.s.get("quota", {}), snapshot, checked_at)
+            if received and self.home and not self.control_missing():
                 try:
-                    await limits.refresh_card(self.s, self.tg, self.home, state, changes, PANEL)
+                    await limits.refresh_card(self.s, self.tg, self.home, state, changes, PANEL, checked_at)
                 except ApiError as exc:
                     if not exc.missing_topic:
                         raise
                     self.mark_missing(self.home)
-            self.s.put("quota", state)
-            self.s.put("quota_at", now())
-            text = tr("**Лимиты Codex**   ·   ", "**Codex limits**   ·   ") + ui.clock(now()) + "\n\n" + limits.bars(state)
+            if received:
+                self.s.put("quota", state)
+                self.s.put("quota_at", checked_at)
+            text = tr("**Лимиты Codex**", "**Codex limits**") + "\n\n" + limits.bars(state)
+            if stamp := self.s.get("quota_at"):
+                text += "\n\n" + limits.checked_label(stamp)
             if self.control_missing():
                 text += tr("\n\nТема управления удалена. Создать заново — /home.",
                            "\n\nThe controls topic was deleted. Use /home to create it again.")

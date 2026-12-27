@@ -1,11 +1,13 @@
 """Quota notifications with disposable SQLite and a stubbed Telegram transport."""
 from pathlib import Path
+from zoneinfo import ZoneInfo
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
 import bot
 import i18n
+import limits
 from storage import Store
 from telegram_api import ApiError, Telegram
 
@@ -101,6 +103,32 @@ class QuotaCard(unittest.IsolatedAsyncioTestCase):
                          ["sendMessage", "editMessageText", "sendMessage",
                           "editMessageText", "editMessageText"])
 
+    async def test_last_successful_check_even_when_usage_is_unchanged(self):
+        self.enterContext(patch.object(limits, "DISPLAY_TZ", ZoneInfo("Europe/Kaliningrad")))
+        with patch("bot.now", return_value=1798386420) as clock:
+            await self.read(snapshot(1))
+            await self.read(snapshot(2))
+            first = self.tg.output.await_args.kwargs["text"]
+            self.assertIn("Обновлено 27.12 в 17:47 EET", first)
+            clock.return_value += 20
+            await self.read(snapshot(2))
+            self.tg.output.assert_awaited_once()
+            clock.return_value += 40
+            await self.read(snapshot(2))
+            edited = self.tg.output.await_args
+            self.assertEqual(edited.args[0], "editMessageText")
+            self.assertEqual(edited.kwargs["message_id"], 11)
+            self.assertIn("Обновлено 27.12 в 17:48 EET", edited.kwargs["text"])
+            stamp = self.store.get("quota_at")
+            clock.return_value += 60
+            await self.read({})
+            await self.read({"rateLimits": {"primary": {"usedPercent": -2}}})
+            self.editor.quota.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                await self.client.quota()
+            self.assertEqual(self.store.get("quota_at"), stamp)
+            self.assertEqual(self.tg.output.await_count, 2)
+
     async def test_many_buckets_never_split_the_card(self):
         for used in (2, 3, 4):
             await self.read({"rateLimitsByLimitId": {
@@ -108,3 +136,4 @@ class QuotaCard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tg.output.await_count, 2)
         self.assertEqual(self.tg.output.await_args.args[0], "editMessageText")
         self.assertIn("Лимиты", self.tg.output.await_args.kwargs["text"])
+        self.assertIn("Обновлено", self.tg.output.await_args.kwargs["text"])

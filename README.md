@@ -94,7 +94,7 @@ To review text first, enable **Settings** → **Confirm sending**. The choice su
 
 **My messages** is off by default. When enabled, new prompts and accepted corrections from VS Code appear silently under **You** across all projects with forwarding enabled. **Answers and progress** and **Mute** apply. Messages submitted through Telegram do not echo back. Use **History** to view earlier text. File attachments and editor context are excluded. Automatic redaction can miss sensitive information.
 
-The relay checks quota every minute. The first change creates one card showing all remaining limits and reset times. Further changes update the same card. If you delete it, the next change creates a replacement. Monitoring and history reads do not initiate model turns. Explicit tasks, accepted corrections and resumed queued work can consume quota.
+The relay checks quota every minute. The first change creates one card showing remaining limits and reset times. The footer shows the last successful check in the configured time zone, even when percentages stay the same. If you delete the card, the next check can replace it while the controls topic exists. Monitoring and history reads do not initiate model turns. Explicit tasks, accepted corrections and resumed queued work can consume quota.
 
 If VS Code has just started, open any Codex conversation in the matching project. The relay confirms that a message has been queued and updates the same card with the editor connection result. It waits up to ten minutes for the editor to become available. Every five seconds it checks that the same messages are still queued. A queue change, ambiguous window or unconfirmed resume stops the retry. It never submits the prompt again.
 

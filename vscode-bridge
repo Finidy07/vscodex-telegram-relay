@@ -151,6 +151,7 @@ class Bridge:
         self.questions = {}  # Server request IDs stay inside this process.
         self.answered = set()  # Ignore late editor responses until the server reuses the ID.
         self.async_items = {}
+        self.compactions = {}  # Only running items, never historical turns or their text.
         self.state = threading.Lock()
         self.writer = threading.Lock()
         self.loading = threading.Lock()
@@ -174,12 +175,13 @@ class Bridge:
             elif msg.get("method") in ("thread/start", "thread/resume", "thread/read"):
                 self.editor_requests.add(msg["id"])
             elif msg.get("method") == "turn/interrupt" and isinstance(msg.get("params"), dict):
-                self.drop_questions(msg["params"].get("threadId"), msg["params"].get("turnId"))
+                self.interrupt(msg["params"].get("threadId"), msg["params"].get("turnId"))
 
-    def drop_questions(self, thread, turn):
+    def interrupt(self, thread, turn):
         # Caller holds the state lock.
         if isinstance(thread, str) and isinstance(turn, str):
             self.async_items.pop((thread, turn), None)
+            self.compactions.pop((thread, turn), None)
         for rid, q in list(self.questions.items()):
             if (q["threadId"], q["turnId"]) == (thread, turn):
                 del self.questions[rid]
@@ -190,7 +192,18 @@ class Bridge:
                 or self.active.get(thread) != turn or not isinstance(item, dict)):
             return
         pair = thread, turn
-        if method == "item/completed" and item.get("type") == "agentMessage":
+        if item.get("type") == "contextCompaction":
+            item_id = item.get("id")
+            if not isinstance(item_id, str) or not item_id or len(item_id) > 256:
+                return
+            current = self.compactions.get(pair, {})
+            if method == "item/started" and current.get("itemId") != item_id:
+                started = params.get("startedAtMs", time.time_ns() // 1_000_000)
+                if type(started) is int and started > 0:
+                    self.compactions[pair] = dict(turnId=turn, itemId=item_id, startedAtMs=started)
+            elif method == "item/completed" and current.get("itemId") == item_id:
+                del self.compactions[pair]
+        elif method == "item/completed" and item.get("type") == "agentMessage":
             questions = question_set(item.get("questions"))
             item_id = item.get("id")
             if questions and isinstance(item_id, str) and item_id.startswith("call_"):
@@ -254,6 +267,9 @@ class Bridge:
                 turn = params.get("turn")
                 if method in ("item/started", "item/completed"):
                     self.track_item(method, params)
+                elif (method == "thread/compacted" and isinstance(thread, str)
+                      and isinstance(params.get("turnId"), str)):
+                    self.compactions.pop((thread, params["turnId"]), None)
                 elif method == "serverRequest/resolved":
                     resolved = params.get("requestId")
                     if type(resolved) in (int, str) and self.questions.get(resolved, {}).get("threadId") == thread:
@@ -289,9 +305,10 @@ class Bridge:
                         and (status is None or isinstance(status, dict) and status.get("type") == "active")
                         and isinstance(last.get("id"), str) and last["id"]):
                     self.active[thread["id"]] = last["id"]
-            for pair in list(self.async_items):
-                if self.active.get(pair[0]) != pair[1]:
-                    del self.async_items[pair]
+            for entries in (self.async_items, self.compactions):
+                for pair in list(entries):
+                    if self.active.get(pair[0]) != pair[1]:
+                        del entries[pair]
             for request_id, q in list(self.questions.items()):
                 if self.active.get(q["threadId"]) != q["turnId"]:
                     del self.questions[request_id]
@@ -300,7 +317,10 @@ class Bridge:
     def request(self, req):
         if req == {"op": "list"}:
             with self.state:
-                return {"active": self.active.copy(), "known": list(self.known)}
+                result = {"active": self.active.copy(), "known": list(self.known)}
+                if self.compactions:
+                    result["compactions"] = {tid: item.copy() for (tid, _), item in self.compactions.items()}
+                return result
         if req == {"op": "questions"}:
             with self.state:
                 return {"pending": list(self.questions.values())}
@@ -370,7 +390,7 @@ class Bridge:
                 accepted = result == {}
                 if accepted:
                     with self.state:
-                        self.drop_questions(thread, turn)
+                        self.interrupt(thread, turn)
             return {"ok": True} if accepted else failure("rejected")
         except RpcFailure as exc:
             return failure(str(exc))

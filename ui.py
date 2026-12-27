@@ -99,6 +99,11 @@ def destination(row):
     return f"topic:{row['topic']}" if row["topic"] else f"open:{row['idx']}"
 
 
+def compaction_notice():
+    return tr("**⏳ Сжатие контекста**\n\nЭто может занять несколько минут. Повторять запрос не нужно.",
+              "**⏳ Compacting context**\n\nThis may take a few minutes. No need to resend your message.")
+
+
 def load_status(state, waiting=False):
     message = {
         "resumed": tr("Диалог загружен в Codex.", "Chat loaded in Codex."),

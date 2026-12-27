@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Private, button-driven Telegram companion for VS Code in WSL."""
 import asyncio
+from datetime import datetime
 import fcntl
 import logging
 import os
@@ -10,7 +11,8 @@ import signal
 import sys
 import time
 
-from codex_link import STATE, Observer, Rejected, active_sessions, live_action, ensure_loaded
+from codex_link import (STATE, Observer, Rejected, active_sessions, active_compactions,
+                        editor_status, live_action, ensure_loaded)
 import limits
 import i18n
 from i18n import tr
@@ -38,7 +40,13 @@ class Bot:
         self.tg, self.codex, self.s = tg, codex, store
         self.session = session
         self.ready = False
-        self.select_language(store.get("language", "ru"))
+        language = store.get("language")
+        if not language and store.get("control"):
+            # Older installs can have a translated control topic but no saved choice.
+            language = store.get("panel_language") or (
+                "en" if store.get("control_title") == "Codex · Controls and limits" else "ru")
+            store.put("language", language)
+        self.select_language(language or "ru")
         self.drafts = {}
         self.new_prompts = {}
         self.topic_lock = asyncio.Lock()
@@ -49,6 +57,7 @@ class Bot:
         self.pending_loads = {}
         self.load_lock = asyncio.Lock()
         self.started = now()
+        self.compactions_since = time.time_ns() // 1_000_000
         self.home = None
 
         self.retry_topics = 0
@@ -148,7 +157,8 @@ class Bot:
         self.home = self.s.get("control")
         if self.session and not self.session.remaining():
             try:
-                await self.show_lock(self.home)
+                topic = self.s.get("lock_topic", self.home) if self.s.get("lock_prompt") else self.home
+                await self.show_lock(topic)
             except (ApiError, OSError):
                 logging.warning("Could not send the lock prompt")
             logging.info("Telegram ready. Authenticator code required.")
@@ -272,6 +282,15 @@ class Bot:
                     self.s.put("follow:" + tid, None)
             self.s.put("head:" + tid, turn["id"])
 
+    async def compactions(self):
+        for tid, key in (await active_compactions(self.compactions_since)).items():
+            row = self.s.dialog(tid)
+            if not row or self.s.seen(tid, key):
+                continue
+            if not row["muted"] and self.s.get("relay", True):
+                await self.post(tid, ui.dialog_message(row, ui.compaction_notice()))
+            self.s.mark(tid, key)
+
     async def quota(self):
         async with self.quota_lock:
             snapshot = await self.codex.quota()
@@ -379,7 +398,7 @@ class Bot:
                 if state in RETRY_LOOKUP and self.s.dialog(tid)["topic"]:
                     self.pending_loads[tid] = pending
 
-    async def apply(self, topic, tid, op, key):
+    async def apply(self, topic, tid, op, key, *, queued=None):
         draft = self.drafts.get(key)
         if not draft or draft[1:3] != (topic, tid) or draft[0] < now():
             return tr("Кнопка устарела. Пришлите сообщение заново.", "This button has expired. Send the message again.")
@@ -395,7 +414,17 @@ class Bot:
         self.drafts.pop(key)
         if op == "enqueue":
             submitted = await self.codex.enqueue(tid, text)
-            return tr("🕓 Добавлено в очередь. ", "🕓 Added to queue. ") + await self.load_dialog(tid, submitted)
+            status = tr("🕓 Добавлено в очередь. ", "🕓 Added to queue. ")
+            if not queued:
+                return status + await self.load_dialog(tid, submitted)
+            # A stalled Telegram connection must not delay the editor request.
+            _, outcome = await asyncio.gather(queued(status), self.load_dialog(tid, submitted),
+                                              return_exceptions=True)
+            if isinstance(outcome, (Rejected, OSError, ValueError, KeyError)):
+                outcome = ui.load_status("unconfirmed")
+            elif isinstance(outcome, BaseException):
+                raise outcome
+            return status + outcome
         if op == "steer":
             # Install the marker before the RPC. A reply can arrive before its acknowledgement.
             previous = self.s.get("follow:" + tid)
@@ -427,13 +456,23 @@ class Bot:
         elif op == "dialogs" and arg.isdecimal():
             await self.dialogs(topic, int(arg), source)
         elif op == "active":
-            live = await active_sessions()
+            live, online, total = await editor_status()
             rows = []
             for key in live:
                 d = self.s.dialog(key)
                 if d:
                     rows.append([("🟢  " + ui.label(d, 40), ui.destination(d))])
-            text = tr("**В работе**", "**Active**") + (f"   ·   {len(rows)}" if rows else tr("\n\nАктивных задач пока не видно.", "\n\nNo active tasks found."))
+            text = tr("**В работе**", "**Active**")
+            if not online:
+                text += "\n\n" + ui.load_status("offline")
+            elif rows:
+                text += f"   ·   {len(rows)}"
+            elif live:
+                text += tr("\n\nСписок диалогов обновляется.", "\n\nThe chat list is updating.")
+            else:
+                text += tr("\n\nАктивных задач пока не видно.", "\n\nNo active tasks found.")
+            if 0 < online < total:
+                text += tr("\nНе все окна VS Code ответили.", "\nSome VS Code windows did not respond.")
             await self.panel(topic, text, rows + [[(tr("Обновить", "Refresh"), "active"), (tr("‹ Главная", "‹ Home"), "menu")]], source)
         elif op == "limits":
             snapshot = await self.quota()
@@ -465,11 +504,21 @@ class Bot:
             elif op == "load":
                 await self.tg.send(topic, await self.load_dialog(tid), CONTROLS)
             elif op == "history":
-                page = await self.codex.turns(tid)
+                try:
+                    page = await self.codex.turns(tid)
+                except (Rejected, OSError, ValueError, KeyError):
+                    await self.tg.send(topic, tr("Не удалось загрузить историю. Попробуйте ещё раз через несколько секунд.",
+                                                 "Could not load history. Try again in a few seconds."), CONTROLS)
+                    return
                 recent = [text for t in reversed(page["data"]) for _, text in visible(t)]
                 await self.tg.send(topic, ui.history(row, recent), CONTROLS)
             elif op == "queue":
-                queued = await self.codex.queued(tid)
+                try:
+                    queued = await self.codex.queued(tid)
+                except (Rejected, OSError, ValueError, KeyError):
+                    await self.tg.send(topic, tr("Не удалось проверить очередь. Обновите её перед повторной отправкой.",
+                                                 "Could not check the queue. Refresh it before sending again."), CONTROLS)
+                    return
                 lines = [literal(safe(" ".join(i.get("text", "") for i in q["input"]))[:150]) for q in queued[:8]]
                 await self.tg.send(topic, tr("**В очереди**", "**Queued**") + f"   ·   {len(queued)}" + "".join("\n• " + l for l in lines),
                                    CONTROLS)
@@ -486,28 +535,55 @@ class Bot:
             elif op == "pick":
                 await new_dialog.tap(self, row, data, source)
             elif op in ("steer", "enqueue", "stop", "cancel"):
+                progress = None
+                async def confirm_queue(status):
+                    nonlocal progress
+                    try:
+                        progress = await self.tg.send(topic, status + tr("Подключаюсь к VS Code…",
+                                                                        "Connecting to VS Code…"), quiet=True)
+                    except (ApiError, OSError):
+                        logging.warning("Could not display queue progress")
                 try:
-                    result = await self.apply(topic, tid, op, arg)
+                    result = await self.apply(topic, tid, op, arg, queued=confirm_queue)
                 except Rejected:
                     result = tr("Codex отклонил запрос. Проверьте диалог в VS Code.", "Codex rejected the request. Check the chat in VS Code.")
                 except (OSError, ValueError, KeyError):
                     result = tr("Нет подтверждения доставки. Проверьте диалог в VS Code перед повтором.", "Delivery unconfirmed. Check the chat in VS Code before retrying.")
-                await self.tg.send(topic, result, [[(tr("☰ Управление", "☰ Controls"), "controls")]], True)
+                rows = [[(tr("☰ Управление", "☰ Controls"), "controls")]]
+                if type(progress) is int:
+                    await self.tg.panel(topic, result, rows, progress)
+                else:
+                    await self.tg.send(topic, result, rows, True)
 
-    @staticmethod
-    def lock_prompt():
-        return tr("🔒 Доступ закрыт. Отправьте 6 цифр из приложения-аутентификатора или /unlock и код.",
-                  "🔒 Locked. Send the six digits from your authenticator app or /unlock followed by the code.")
-
-    async def show_lock(self, topic, rejected=False):
-        # One prompt per owner, shared across topics and service restarts.
-        text = self.lock_prompt()
+    def lock_prompt(self, rejected=False):
+        left, retry = self.session.attempts()
+        if retry:
+            until = datetime.fromtimestamp(retry, limits.DISPLAY_TZ).strftime("%H:%M:%S %Z")
+            return tr(f"🔒 Пять ошибок. Вход заблокирован до {until}. После этого отправьте новый код.",
+                      f"🔒 Five failed attempts. Sign-in is paused until {until}. Send a new code then.")
         if rejected:
-            text += "\n\n" + tr(
-                "Код не принят. Дождитесь нового кода. После пяти ошибок вход закрыт на 5 минут.",
-                "Code rejected. Wait for a new code. Five failed attempts pause sign-in for 5 minutes.")
-        mid = await self.tg.panel(topic, text, [], self.s.get("lock_prompt"))
+            return tr(f"🔒 Код не принят. Осталось попыток — {left} из {totp.MAX_FAILURES}. "
+                      "Дождитесь нового кода в приложении и отправьте его один раз.",
+                      f"🔒 Code rejected. Attempts left — {left} of {totp.MAX_FAILURES}. "
+                      "Wait for a new code in your app and send it once.")
+        return tr("🔒 Доступ закрыт. Отправьте 6 цифр из приложения-аутентификатора или /unlock и код. "
+                  "Дождитесь подтверждения, оно может занять несколько секунд.",
+                  "🔒 Locked. Send the six digits from your authenticator app or /unlock followed by the code. "
+                  "Wait for confirmation. It may take a few seconds.")
+
+    async def show_lock(self, topic, rejected=False, unsent=False):
+        text = self.lock_prompt(rejected)
+        if unsent:
+            text += "\n\n" + tr("Сообщение не отправлено. После входа отправьте его заново.",
+                                "Message not sent. Send it again after signing in.")
+        previous = self.s.get("lock_prompt")
+        # Editing by message ID leaves the reminder in its original topic.
+        move = previous and self.s.get("lock_topic", self.home) != topic
+        mid = await self.tg.panel(topic, text, [], None if move else previous)
         self.s.put("lock_prompt", mid)
+        self.s.put("lock_topic", topic)
+        if move and previous != mid:
+            await self.remove_auth_message(previous)
 
     async def remove_auth_message(self, mid):
         if not mid:
@@ -533,27 +609,43 @@ class Bot:
             # A conversation with an unanswered question may have left the recent page.
             self.watch.update({tid: now() + 90 for tid, event in self.inbox.reopen
                                if not event.startswith("rpc:")})
-        # An old prompt may be outside Telegram's deletion window. Always try the code.
-        prompt = self.s.get("lock_prompt") if accepted else None
-        _, removed = await asyncio.gather(self.remove_auth_message(msg.get("message_id")),
-                                          self.remove_auth_message(prompt))
+            self.compactions_since = time.time_ns() // 1_000_000
+            response = self.session.run(self.welcome, topic)
+        elif already_open:
+            response = self.tg.send(topic, tr("Доступ уже открыт. Закрыть — /lock.",
+                                              "Already unlocked. Send /lock to lock now."))
+        else:
+            response = self.show_lock(topic, rejected=True)
+        # Report the outcome without waiting for either deletion.
+        _, removed, result = await asyncio.gather(
+            self.remove_auth_message(msg.get("message_id")),
+            self.remove_auth_message(self.s.get("lock_prompt") if accepted else None),
+            response, return_exceptions=True)
         if removed:
             self.s.put("lock_prompt", None)
-        if already_open:
-            await self.tg.send(topic, tr("Доступ уже открыт. Закрыть — /lock.",
-                                         "Already unlocked. Send /lock to lock now."))
-            return
-        if not accepted:
-            await self.show_lock(topic, rejected=True)
-            return
-        await self.session.run(self.welcome, topic)
+        if isinstance(result, BaseException):
+            raise result
 
     async def welcome(self, topic):
-        if not self.ready:
+        until = datetime.fromtimestamp(self.session.expires, limits.DISPLAY_TZ).strftime("%d.%m %H:%M %Z")
+        text = tr(f"🔓 Доступ открыт на {self.session.hours} ч, до {until}. Закрыть сейчас — /lock.",
+                  f"🔓 Access granted for {self.session.hours} h until {until}. Lock now with /lock.")
+        if self.ready:
+            return await self.tg.send(topic, text, HOME)
+        mid = None
+        try:
+            mid = await self.tg.send(topic, text + tr("\nЗагружаю диалоги…", "\nLoading chats…"), HOME)
+        except (ApiError, OSError):
+            logging.warning("Could not confirm sign-in")
+        try:
             await self.setup()
-        hours = self.session.hours
-        await self.tg.send(topic, tr(f"🔓 Доступ открыт на {hours} ч. Закрыть сейчас — /lock.",
-                                    f"🔓 Access granted for {hours} h. Lock now with /lock."), HOME)
+        except (ApiError, OSError, Rejected, KeyError, ValueError):
+            if type(mid) is int:
+                await self.tg.panel(topic, text + tr("\nНе удалось загрузить меню. Повторите /menu.",
+                                                     "\nCould not load the menu. Try /menu again."), HOME, mid)
+            raise
+        if type(mid) is int:
+            await self.tg.panel(topic, text, HOME, mid)
 
     async def handle(self, update):
         if not authorized(update, self.tg.owner, self.tg.bot_id):
@@ -575,7 +667,8 @@ class Bot:
             self.clear_pending()
             await self.show_lock(topic)
             return
-        if command == "/unlock" or (not self.session.remaining() and re.fullmatch(r"[0-9]{6}", text)):
+        if command == "/unlock" or (re.fullmatch(r"[0-9]{6}", text) and
+                                    (not self.session.remaining() or self.session.is_code(text, msg["date"]))):
             code = text.split(maxsplit=1)[-1]
             if re.fullmatch(r"[0-9]{6}", code):
                 await self.unlock(topic, msg, code)
@@ -588,10 +681,15 @@ class Bot:
             if query:
                 await self.tg.call("answerCallbackQuery", callback_query_id=query["id"],
                                    text=self.lock_prompt(), show_alert=True)
-            elif text:
-                await self.show_lock(topic)
+            elif text or self.is_attachment(msg):
+                await self.show_lock(topic, unsent=not text.startswith("/"))
             return
         await self.session.run(self.dispatch, query, msg, topic)
+
+    @staticmethod
+    def is_attachment(msg):
+        return any(key in msg for key in ("audio", "video", "voice", "video_note", "sticker",
+                                           "photo", "animation", "document", "contact", "location"))
 
     async def dispatch(self, query, msg, topic):
         if self.session and not self.ready:
@@ -609,14 +707,23 @@ class Bot:
                 await self.inbox.tap(row, query["data"], msg["message_id"])
             elif row or topic in (None, self.home, 1):
                 await self.buttons(topic, row, query.get("data", ""), msg["message_id"])
+        elif self.is_attachment(msg):
+            await self.tg.send(topic, tr("Вложение не отправлено. Пришлите текст в тему диалога.",
+                                         "Attachment not sent. Send text in the chat topic."))
         elif msg.get("text"):
-            if topic not in (None, self.home, 1) and not row:
-                return
             command = msg["text"].split("@")[0].strip()
-            if command in ("/start", "/language"):
+            if topic not in (None, self.home, 1) and not row:
+                await self.tg.send(topic, tr("Эта тема не связана с диалогом. Откройте /menu в теме управления и выберите диалог. Сообщение не отправлено.",
+                                             "No chat is linked to this topic. Choose a chat from /menu in the controls topic. Message not sent."))
+                return
+            if command == "/language" or (command == "/start" and not self.s.get("language")):
                 await self.language_menu(topic)
-            elif not row or command == "/menu":
-                await self.panel(topic, ui.dashboard(self.s, await active_sessions()), HOME)
+            elif not row or command in ("/menu", "/start"):
+                hint = ""
+                if command not in ("/menu", "/start"):
+                    hint = tr("Сообщение не отправлено. Откройте диалог и отправьте текст в его тему.\n\n",
+                              "Message not sent. Open a chat and send the text in its topic.\n\n")
+                await self.panel(topic, hint + ui.dashboard(self.s, await active_sessions()), HOME)
             elif await new_dialog.reply(self, row, msg):
                 return
             elif not await self.inbox.text(row, msg):
@@ -662,9 +769,13 @@ async def main():
     tasks = []
     try:
         await observer.open()
-        await bot.setup()
+        if session and session.remaining():
+            await session.run(bot.setup)
+        else:
+            await bot.setup()
         tasks = [asyncio.create_task(job) for job in (
             bot.poll(), bot.periodic(bot.scan, 4), bot.periodic(bot.quota, 60),
+            bot.periodic(bot.compactions, 2),
             bot.periodic(bot.refresh_names, 60), bot.periodic(bot.inbox.poll, 3),
             bot.periodic(bot.retry_loads, 5), quit_event.wait())]
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)

@@ -6,7 +6,7 @@ import re
 import time
 
 from settings import SetupError
-from formatting import format_parts, literal
+from formatting import format_parts, literal, rich_message
 
 
 class ApiError(Exception):
@@ -89,7 +89,7 @@ class BotAPI:
         return result["result"]
 
     async def call(self, method, **params):
-        if method in {"sendMessage", "deleteMessage", "createForumTopic", "deleteForumTopic",
+        if method in {"sendMessage", "sendRichMessage", "deleteMessage", "createForumTopic", "deleteForumTopic",
                       "editForumTopic", "editMessageText"}:
             if not isinstance(self, Telegram):
                 raise ValueError("no private owner configured")
@@ -170,12 +170,22 @@ class Telegram(BotAPI):
         data = {"disable_notification": quiet, "protect_content": False}
         if topic:
             data["message_thread_id"] = topic
+        if reply_to:
+            data["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+        rich = rich_message(text)
+        if rich:
+            markup = {"reply_markup": keyboard(rows, self.username)} if rows else {}
+            try:
+                sent = await self.output("sendRichMessage", rich_message=rich, **data, **markup)
+                return sent["message_id"]
+            except ApiError as exc:
+                # Retry as text only after a definite refusal, never on a lost response.
+                if exc.missing_topic or exc.code not in (400, 404):
+                    raise
         pieces = format_parts(text)
         for i, (part, entities) in enumerate(pieces):
             if rows and i == len(pieces) - 1:
                 data["reply_markup"] = keyboard(rows, self.username)
-            if i == 0 and reply_to:
-                data["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
             sent = await self._text("sendMessage", part, entities, **data)
             data.pop("reply_parameters", None)
         if pieces:

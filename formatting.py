@@ -13,6 +13,7 @@ _INLINE = re.compile(
     r"|\[(?P<label>[^\[\]\n]+)\]\((?P<url>[^()\n]+)\)"
 )
 _FENCE = re.compile(r"(?m)^ {0,3}`{3}[ \t]*([\w#+.-]{0,32})[ \t]*\r?$")
+_CELL_MARKER = re.compile(r"\\.|`[^`\r\n]*`|\|")
 _HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", re.I)
 
 
@@ -50,30 +51,62 @@ def _inline(line, style):
     yield line[start:], style
 
 
-def _lines(text):
-    for line in text.splitlines(keepends=True):
-        style = {}
-        if m := re.match(r"^ {0,3}#{1,6}[ \t]+", line):
-            line, style = line[m.end():], {"type": "bold"}
+def _row(line):
+    """Split at unescaped pipes outside inline code, allowing optional outer pipes."""
+    if line.startswith(("    ", "\t")):
+        return []  # Indented code.
+    line = line.strip()
+    cells, start = [], 0
+    for m in _CELL_MARKER.finditer(line):
+        if m[0] == "|":
+            if m.start():
+                cells.append(line[start:m.start()].strip())
+            start = m.end()
+    if start and start < len(line):
+        cells.append(line[start:].strip())
+    return [cell.replace(r"\|", "|") for cell in cells]
+
+
+def _lines(text, tables=True):
+    lines = text.splitlines(keepends=True)
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if tables and "|" in line and i < len(lines) and "|" in lines[i] and "-" in lines[i]:
+            header, rules = _row(line), _row(lines[i])
+            if any(header) and len(header) == len(rules) and all(re.fullmatch(":?-+:?", s) for s in rules):
+                align = ["left" if not s.endswith(":") else "center" if s.startswith(":") else "right"
+                         for s in rules]
+                rows = [header]
+                i += 1
+                while i < len(lines):
+                    cells = _row(lines[i])
+                    if len(cells) != len(header):
+                        break
+                    rows.append(cells)
+                    i += 1
+                end = "\n" if lines[i - 1].endswith("\n") else ""
+                yield rows, {"type": "table", "align": align, "end": end}
+                continue
+        if m := re.match(r"^ {0,3}(#{1,6})[ \t]+", line):
+            yield line[m.end():], {"type": "heading", "size": len(m[1])}
         elif m := re.match(r"^ {0,3}>[ \t]?", line):
-            # A quote spans the whole line. Don't interleave it with inline code.
-            quote = _inline(line[m.end():], {})
-            yield "".join(t + (" (" + e["url"] + ")" if "url" in e else "")
-                          for t, e in quote), {"type": "blockquote"}
-            continue
+            yield line[m.end():], {"type": "blockquote"}
         else:
-            line = re.sub(r"^([ \t]*)[-*+][ \t]+", r"\1• ", line)
-        yield from _inline(line, style)
+            yield re.sub(r"^([ \t]*)[-*+][ \t]+", r"\1• ", line), {"type": "paragraph"}
 
 
-def _segments(text):
+def _blocks(text):
+    text = re.sub(r"[\x00\ud800-\udfff]", "\ufffd", text)
     start = 0
     markers = _FENCE.finditer(text)
     for opening in markers:
+        yield from _lines(text[start:opening.start()])
         closing = next((m for m in markers if not m[1]), None)
         if closing is None:
-            break
-        yield from _lines(text[start:opening.start()])
+            yield from _lines(text[opening.start():], tables=False)
+            return
         pre = {"type": "pre"}
         if opening[1] and opening[1].isascii():
             pre["language"] = opening[1]
@@ -83,13 +116,86 @@ def _segments(text):
     yield from _lines(text[start:])
 
 
+def _rich_text(text):
+    parts = []
+    for part, style in _inline(text, {}):
+        if not part:
+            continue
+        if not style:
+            parts.append(part)
+        elif style["type"] == "text_link":
+            parts.append({"type": "url", "url": style["url"], "text": part})
+        else:
+            parts.append(dict(style, text=part))
+    if all(isinstance(part, str) for part in parts):
+        return "".join(parts)
+    return parts[0] if len(parts) == 1 else parts
+
+
+def rich_message(text: str) -> dict | None:
+    """Use explicit Bot API blocks for tables. Never interpret arbitrary HTML or media."""
+    if "|" not in text or len(text) > 32768:
+        return None
+    blocks, count, has_table = [], 0, False
+    for body, style in _blocks(text):
+        kind = style["type"]
+        if kind == "table":
+            if len(style["align"]) > 20:
+                return None
+            has_table = True
+            count += len(body)
+            cells = [[dict(text=_rich_text(cell), align=align, valign="top")
+                      for cell, align in zip(row, style["align"])] for row in body]
+            for cell in cells[0]:
+                cell["is_header"] = True
+            blocks.append(dict(type="table", cells=cells, is_bordered=True, is_compact=True))
+        elif not body.strip():
+            continue
+        elif kind == "pre":
+            blocks.append(dict(style, text=body))
+        elif kind == "blockquote":
+            count += 1
+            blocks.append(dict(style, blocks=[dict(type="paragraph", text=_rich_text(body.rstrip("\r\n")))]))
+        else:
+            blocks.append(dict(style, text=_rich_text(body.rstrip("\r\n"))))
+        count += 1
+        if count > 500:
+            return None
+    if has_table:
+        return {"blocks": blocks, "skip_entity_detection": True}
+    return None
+
+
+def _segments(text):
+    for body, style in _blocks(text):
+        kind = style["type"]
+        if kind == "table":
+            # Plain-message fallback wraps naturally, even for long cells on a phone.
+            for i, row in enumerate(body):
+                if i:
+                    yield "• ", {}
+                for j, cell in enumerate(row):
+                    if j:
+                        yield " · ", {}
+                    yield from _inline(cell or "—", {} if i else {"type": "bold"})
+                yield "\n" if i + 1 < len(body) else style["end"], {}
+        elif kind == "pre":
+            yield body, style
+        elif kind == "blockquote":
+            # A quote spans the whole line. Don't interleave it with inline code.
+            quote = _inline(body, {})
+            yield "".join(t + (" (" + e["url"] + ")" if "url" in e else "")
+                          for t, e in quote), style
+        else:
+            yield from _inline(body, {"type": "bold"} if kind == "heading" else {})
+
+
 def format_parts(text: str, limit: int = 3800) -> list[tuple[str, list[dict]]]:
     """Split rendered text, then clip entities and translate indices to UTF-16."""
     if not 2 <= limit <= 4096:
         raise ValueError("limit must fit one Unicode code point and a Telegram message")
     parts, pieces, spans = [], [], []
     pos = 0
-    text = re.sub(r"[\x00\ud800-\udfff]", "\ufffd", text)
     for piece, style in _segments(text):
         pieces.append(piece)
         if style and piece.strip():

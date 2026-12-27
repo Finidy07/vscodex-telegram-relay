@@ -67,6 +67,48 @@ class ProtocolTests(unittest.TestCase):
             "threadId": "thread2", "status": {"type": "idle"}}}))
         self.assertFalse(self.b.active)
 
+    def test_only_live_compaction_metadata_appears_in_list(self):
+        def item(phase, key="a", turn="turn1", start=1000):
+            event = {"method": "item/" + phase, "params": {
+                **PAIR, "turnId": turn, "startedAtMs": start, "item": {
+                    "type": "contextCompaction", "id": key, "text": "never return"}}}
+            self.assertFalse(self.b.observe(json.dumps(event)))
+
+        def current():
+            return self.b.request({"op": "list"}).get("compactions")
+
+        item("completed")
+        item("started", turn="old")
+        item("started", key=[])
+        item("started", start=True)
+        self.assertIsNone(current())
+        item("started")
+        item("started", start=1100)
+        self.assertEqual(current(), {"thread1": {"turnId": "turn1", "itemId": "a",
+                                                 "startedAtMs": 1000}})
+        item("started", key="b", start=1200)
+        item("completed")
+        self.assertEqual(current()["thread1"]["itemId"], "b")
+        item("completed", key="b")
+        self.assertIsNone(current())
+        self.assertEqual(self.b.active, {"thread1": "turn1"})
+
+    def test_compaction_follows_current_turn_and_clears_on_interrupt(self):
+        start = {"method": "item/started", "params": {**PAIR, "item": {
+            "type": "contextCompaction", "id": "a"}}}
+        for end in (event("completed"), event(turn="next"), {"method": "thread/closed", "params": PAIR},
+                    {"method": "thread/compacted", "params": PAIR},
+                    {"method": "thread/status/changed", "params": {**PAIR, "status": {"type": "idle"}}}):
+            self.b.observe(json.dumps(event()))
+            self.b.observe(json.dumps(start))
+            self.assertIn("compactions", self.b.request({"op": "list"}))
+            self.b.observe(json.dumps(end))
+            self.assertNotIn("compactions", self.b.request({"op": "list"}))
+        self.b.observe(json.dumps(event()))
+        self.b.observe(json.dumps(start))
+        self.b.track_editor_request(json.dumps({"id": 8, "method": "turn/interrupt", "params": PAIR}))
+        self.assertNotIn("compactions", self.b.request({"op": "list"}))
+
     def test_no_arbitrary_rpc_or_invalid_data(self):
         for req in (None, {}, [], {"op": "list", "x": 1}, {**STOP, "text": "ignored"},
                     {**STEER, "text": "x"*4097}, {**STEER, "text": "\t"}, {**STEER, "op": []},

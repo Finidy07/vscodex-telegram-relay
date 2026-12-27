@@ -65,7 +65,7 @@ Look for `active (running)` and a **Codex · Controls and limits** topic in Tele
 
 ## Controls
 
-Use `/start` or `/language` to switch between English and Russian. You can also open **Settings** → **Language**. The choice is saved for this bot and owner, including after a service restart. It changes the bot interface, while your messages and Codex output keep their original language.
+After you choose a language, `/start` opens the dashboard. Use `/language` or **Settings** → **Language** to switch between English and Russian. The choice is saved for this bot and owner across service restarts. Older installations without a saved choice inherit the language of the controls panel. Your messages and Codex output keep their original language.
 
 | Telegram button | What happens |
 | --- | --- |
@@ -82,7 +82,11 @@ Use `/start` or `/language` to switch between English and Russian. You can also 
 
 Typing creates a draft for ten minutes. Tap **Steer now**, **Add to queue** or **Cancel**. Quotas are sampled every minute, with crossed percentage points grouped into one alert. Monitoring and history reads do not initiate model turns. Explicit tasks, accepted corrections and resumed queued work can consume quota.
 
-If VS Code has just started, open any Codex conversation in the matching project. For a queued message the relay waits up to ten minutes for the editor to become available. Every five seconds it checks that the same messages are still queued. A queue change, ambiguous window or unconfirmed resume stops the retry. It never submits the prompt again.
+If VS Code has just started, open any Codex conversation in the matching project. The relay confirms that a message has been queued and updates the same card with the editor connection result. It waits up to ten minutes for the editor to become available. Every five seconds it checks that the same messages are still queued. A queue change, ambiguous window or unconfirmed resume stops the retry. It never submits the prompt again.
+
+Long options appear in full in the question. Select the numbered button and confirm your reply. Markdown tables use [native Telegram tables](https://core.telegram.org/bots/api#inputrichblocktable). Oversized tables and tables that Telegram rejects are shown as a list of rows.
+
+The relay sends one notification when it detects context compaction in a connected editor. It checks every two seconds, so very short events can finish between checks. **Answers and progress** and **Mute** apply to these notices. After a bridge update, run **Developer: Reload Window** in VS Code.
 
 ## Configuration
 
@@ -114,8 +118,9 @@ systemctl --user start vscodex-telegram-relay.service
 If setup fails, the service stays stopped. Fix the issue and repeat the commands.
 
 1. Scan the QR code in your authenticator app. The wizard generates it offline with the bundled [Nayuki QR Code generator 1.8.0](https://github.com/nayuki/QR-Code-generator/blob/v1.8.0/python/qrcodegen.py) (MIT). No extra packages are required. If the terminal is too narrow, enter the setup key manually (TOTP, SHA-1, six digits, 30 seconds). Keep the QR code and key private. The key is stored in `~/.config/vscodex-telegram-relay/totp.secret` (`0600`).
-2. Confirm the first code in the terminal. Each code works once. Wait for a **fresh code**, then send `/unlock 123456` with that code or just the six digits in the paired owner’s private chat with the bot. The bot reuses a single lock prompt. It tries to delete every sign-in code and removes the prompt after a successful sign-in when Telegram permits. Five failed attempts block sign-in for five minutes.
-3. Send `/lock` to lock immediately. The relay also locks on expiry or service restart. Locking pauses controls and notifications. Active tasks continue in VS Code. Pending updates may arrive after the next unlock.A pending question may return as a new card. Enter any unfinished reply again.
+2. Confirm the first code in the terminal. Wait for a **fresh code**, then send `/unlock 123456` with that code or just the six digits in the paired owner's private chat with the bot. The bot checks the code when it receives your message. Wait for confirmation, which can take a few seconds. The relay tries to delete each code and removes the prompt after sign-in when Telegram permits. Repeated codes do not extend the session.
+3. The prompt shows the remaining attempts after a failed sign-in. Five failed attempts pause sign-in for five minutes. The bot shows when you can try again. Messages sent while locked are discarded. Resend them after signing in. The prompt follows you to the current topic when Telegram allows removal of the earlier message.
+4. Send `/lock` to lock immediately. Service restarts preserve the original expiry, including downtime. For example, a 12-hour session started at 09:00 expires at 21:00 even if the service was offline for two hours. Sign in once after upgrading from a version that did not save session expiry. Pairing again ends the session. Locking pauses controls and notifications. Active tasks continue in VS Code. Pending updates may arrive after the next unlock. A pending question may return as a new card. Enter any unfinished reply again.
 
 **Unlocking applies to every device signed in to the paired Telegram account.** Anyone with an active Telegram session can use the relay until it locks. Messages already in Telegram remain visible.
 

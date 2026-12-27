@@ -1,5 +1,6 @@
 """Talk to Codex without taking ownership of VS Code's threads."""
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -125,17 +126,47 @@ async def request(path, payload):
             writer.close()
 
 
-async def active_sessions():
+async def _active_windows():
     result = {}
     async def check(path):
         try:
-            active = (await request(path, {"op": "list"}))["active"]
-            for thread, turn in active.items():
-                result[thread] = (path, turn) if thread not in result else None
+            state = await request(path, {"op": "list"})
+            compacting = state.get("compactions")
+            for thread, turn in state["active"].items():
+                item = compacting.get(thread) if isinstance(compacting, dict) else None
+                result[thread] = (path, turn, item) if thread not in result else None
+            return True
         except (OSError, KeyError, ValueError, AttributeError):
-            pass
-    await asyncio.gather(*(check(s) for s in (STATE / "bridge").glob("*.sock")))
-    return {k: v for k, v in result.items() if v}
+            return False
+    replies = await asyncio.gather(*(check(s) for s in (STATE / "bridge").glob("*.sock")))
+    return {k: v for k, v in result.items() if v}, replies
+
+
+async def editor_status():
+    windows, replies = await _active_windows()
+    live = {tid: (path, turn) for tid, (path, turn, _) in windows.items()}
+    return live, sum(replies), len(replies)
+
+
+async def active_sessions():
+    live, _, _ = await editor_status()
+    return live
+
+
+async def active_compactions(since_ms):
+    """Only live, unambiguous compactions started since this relay session opened."""
+    events = {}
+    windows, _ = await _active_windows()
+    for tid, (_, turn, item) in windows.items():
+        if (not isinstance(item, dict) or not isinstance(turn, str) or not turn
+                or item.get("turnId") != turn or type(item.get("startedAtMs")) is not int
+                or item["startedAtMs"] < since_ms or not isinstance(item.get("itemId"), str)
+                or not item["itemId"]):
+            continue
+        # A window change must not repeat the same notice.
+        key = json.dumps(["contextCompaction", turn, item["itemId"]]).encode()
+        events[tid] = hashlib.sha256(key).hexdigest()
+    return events
 
 
 async def live_action(binding, op, thread, text=None):

@@ -1,6 +1,6 @@
 import unittest
 
-from formatting import format_parts, literal
+from formatting import format_parts, literal, rich_message
 
 
 class FormattingTest(unittest.TestCase):
@@ -56,6 +56,72 @@ class FormattingTest(unittest.TestCase):
         self.assertTrue(all(kind == "pre" for kind, _ in spans))
         for _, entities in format_parts(source, 71):
             self.assertEqual(entities[0]["language"], "python")
+
+    def test_native_table_inside_reply(self):
+        import ui
+        topic = "Тема · **буквально** [сайт](https://example.org)"
+        source = ui.dialog_message({"title": "demo · " + topic},
+            "**✅ Ответ**\n\nПроверка.\n\n## Что улучшить\n\n"
+            "| Риск | Приоритет |\n|---|---|\n"
+            "| Все устройства получают доступ после входа | 🔴 **Высокий** |\n"
+            "| Срок после повторного запуска | 🟡 Средний |\n\n"
+            "## Что готово\n- Выход через `/lock`\n```sh\necho 'a | b'\n```")
+        message = rich_message(source)
+        self.assertTrue(message["skip_entity_detection"])
+        answer, quote, intro, heading, table, tail, bullet, pre = message["blocks"]
+        self.assertEqual(answer["text"], {"type": "bold", "text": "✅ Ответ"})
+        self.assertEqual(quote, dict(type="blockquote", blocks=[dict(type="paragraph", text=topic)]))
+        self.assertEqual(intro["text"], "Проверка.")
+        self.assertEqual(heading, dict(type="heading", size=2, text="Что улучшить"))
+        self.assertEqual(table["type"], "table")
+        header, first, last = table["cells"]
+        self.assertEqual(header[0], dict(text="Риск", is_header=True, align="left", valign="top"))
+        self.assertEqual(first[1]["text"], ["🔴 ", {"type": "bold", "text": "Высокий"}])
+        self.assertNotIn("is_header", last[0])
+        self.assertEqual(last[1]["text"], "🟡 Средний")
+        self.assertEqual(tail["text"], "Что готово")
+        self.assertEqual(bullet["text"], ["• Выход через ", {"type": "code", "text": "/lock"}])
+        self.assertEqual(pre, dict(type="pre", language="sh", text="echo 'a | b'"))
+
+    def test_table_escapes_alignment_and_links(self):
+        src = ("Name | Note | Link\r\n:---|:--:|--:\r\n"
+               r"A\|B | `x | y` | [go](https://example.org)" "\r\n"
+               "| C || [bad](tg://user?id=1) |\r\n\r\n"
+               "| Value |\n|--|\n| <img src='https://example.org'> |")
+        first, second = rich_message(src)["blocks"]
+        header, row, last = first["cells"]
+        self.assertEqual([cell["align"] for cell in header], ["left", "center", "right"])
+        self.assertEqual(row[0]["text"], "A|B")
+        self.assertEqual(row[1]["text"], dict(type="code", text="x | y"))
+        self.assertEqual(row[2]["text"], dict(type="url", text="go", url="https://example.org"))
+        self.assertEqual(last[1]["text"], "")
+        self.assertEqual(last[2]["text"], "[bad](tg://user?id=1)")
+        self.assertEqual(second["cells"][1][0]["text"], "<img src='https://example.org'>")
+
+    def test_tables_exclude_literal_and_code(self):
+        table = "| Name | Status |\n| --- | --- |\n| web | ok |"
+        fenced = "```md\n" + table + "\n```"
+        self.assertEqual(self.checked(fenced, table), [("pre", table)])
+        self.assertEqual(self.checked(literal(table), table), [])
+        indented = "\n".join("    " + line for line in table.splitlines())
+        for src in (fenced, fenced[:-3], literal(table), indented, "a | b\nc | d", "x | y\n---|---|---",
+                    "note `a | b`\n--|--", "A | B\n1 | 2\nx | y"):
+            self.assertIsNone(rich_message(src), src)
+
+    def test_table_limit_fallback_keeps_cells_and_utf16_spans(self):
+        value = "Текст 🌔" * 5000
+        source = "А | Б\n--|--\n**" + value + "** | done\n\nПосле."
+        self.assertIsNone(rich_message(source))
+        spans = self.checked(source, "А · Б\n• " + value + " · done\n\nПосле.", 97)
+        self.assertEqual("".join(s for _, s in spans).replace(" ", ""), "АБ" + value.replace(" ", ""))
+        wide = "\n".join("|".join([cell] * 21) for cell in ("Name", "--", "entry"))
+        self.assertIsNone(rich_message(wide))
+        self.assertEqual(format_parts(wide)[0][0].count("entry"), 21)
+        tall = "A|B\n--|--\n" + "1|2\n" * 498
+        self.assertEqual(len(rich_message(tall)["blocks"][0]["cells"]), 499)
+        self.assertIsNone(rich_message(tall + "3|4"))
+        self.assertIsNone(rich_message("> quote\n" + tall))
+        self.checked(tall, "A · B\n" + "• 1 · 2\n" * 498)
 
     def test_stress(self):
         word = "а😀中🏝️" * 1700

@@ -275,6 +275,31 @@ requires_openai_auth = false
             self.assertEqual(body["reasoning"]["effort"], "xhigh")
         self.assertIn(b"ultra_mock", self.requests[0])
 
+    async def test_real_compaction(self):
+        # Hold the local provider open while the editor emits the live item.
+        await self.owner._call("turn/start", threadId=self.thread, input=[{"type": "text", "text": "first_mock"}])
+        await asyncio.wait_for(self.waiting.wait(), 10)
+        self.release.set()
+        async with asyncio.timeout(10):
+            while self.thread in (await request(self.sock, {"op": "list"}))["active"]:
+                await asyncio.sleep(.05)
+        self.release.clear()
+        try:
+            await self.owner._call("thread/compact/start", threadId=self.thread)
+            async with asyncio.timeout(10):
+                while True:
+                    state = await request(self.sock, {"op": "list"})
+                    if self.thread in state.get("compactions", {}):
+                        break
+                    await asyncio.sleep(.05)
+            self.assertEqual(state["compactions"][self.thread]["turnId"], state["active"][self.thread])
+        finally:
+            self.release.set()
+        async with asyncio.timeout(10):
+            while self.thread in (await request(self.sock, {"op": "list"}))["active"]:
+                await asyncio.sleep(.05)
+        self.assertNotIn("compactions", await request(self.sock, {"op": "list"}))
+
     async def test_real_bridge(self):
         self.assertEqual(self.started["approvalPolicy"], "on-request")
         self.assertEqual(self.started["sandbox"], {"type": "readOnly", "networkAccess": False})

@@ -159,12 +159,13 @@ class Bot:
             self.s.put("control_title", self.control_title())
         await self.sync_control_title()
         await self.scan(initial=True)
+        # A dropped welcome panel must not stall workers after a successful unlock.
+        self.ready = True
         if not self.s.get("language"):
             await self.language_menu(self.home)
         elif self.s.get("panel_language") != i18n.language():
             await self.panel(self.home, ui.dashboard(self.s, await active_sessions()), HOME)
             self.s.put("panel_language", i18n.language())
-        self.ready = True
         logging.info("Telegram ready. Private topics enabled. Observer online.")
 
     def index(self, data):

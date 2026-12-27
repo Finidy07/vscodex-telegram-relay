@@ -143,6 +143,18 @@ class Access(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(self.session.run(late), 1)
         self.assertFalse(self.session.operations)
 
+    async def test_lost_welcome_panel_does_not_suspend_workers(self):
+        self.tg.panel.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            await self.client.handle(self.message("/unlock 287082"))
+        self.assertTrue(self.client.ready)
+        self.assertTrue(self.session.remaining())
+        job = AsyncMock()
+        with patch("bot.asyncio.sleep", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.client.periodic(job, 4)
+        job.assert_awaited_once()
+
     async def test_no_stale_actions_during_unlock_and_immediate_lock(self):
         self.client.pending_loads["A"] = (1000, ("id",))
         self.client.draft(9, "A", "write", None, "expired")

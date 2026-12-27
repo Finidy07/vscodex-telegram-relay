@@ -142,6 +142,7 @@ class TopicStart(unittest.IsolatedAsyncioTestCase):
                                                effort="high", text="First message")])
         self.editor.enqueue.assert_not_awaited()
         self.assertEqual(self.store.dialog("fresh")["topic"], 88)
+        self.tg.rename.assert_awaited_once_with(88, "demo · First message")
         self.editor.threads.return_value = {"data": [self.thread()]}
         await self.client.scan()
         await self.client.refresh_names()

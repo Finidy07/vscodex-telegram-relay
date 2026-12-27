@@ -7,7 +7,7 @@ import time
 from codex_link import Rejected, project_sources, project_window, request
 from formatting import literal
 from i18n import tr
-from storage import name, safe
+from storage import name, preview_title, safe
 from ui import CONTROLS, shorten, label
 from telegram_api import ApiError
 
@@ -265,12 +265,19 @@ async def launch_in_topic(bot, topic, form):
             return status
         if tid == form.tid:
             return unconfirmed()
-        provisional = name({"id": tid, "cwd": form.cwd})
+        thread = {"id": tid, "cwd": form.cwd}
+        provisional = name(thread)
         bot.s.remember(tid, provisional, 0)
         bound = bot.s.db.execute("UPDATE dialogs SET topic=? WHERE tid=? AND topic IS NULL AND muted=0",
                                  (topic, tid))
         if bound.rowcount != 1:
             return unconfirmed()
+        fallback = preview_title(form.text)
+        if fallback:
+            bot.s.put("telegram_title:" + tid, fallback)
+            # A concurrent scan may already have saved a real editor title.
+            bot.s.db.execute("UPDATE dialogs SET title=? WHERE tid=? AND title=?",
+                             (name(thread, fallback=fallback), tid, provisional))
         if not form.saved and not bot.s.get("topic_preset"):
             bot.s.put("topic_preset", {"cwd": form.cwd})
         bot.s.touch(tid)
@@ -306,8 +313,12 @@ async def preset_tap(bot, topic, data, mid):
             status = tr("Настройки новых диалогов сброшены.", "New chat defaults cleared.")
         else:
             status = tr("Отменено.", "Canceled.")
-        rows = CONTROLS if form.created_tid and bot.s.find(topic=topic) else []
-        await bot.tg.panel(topic, status, rows, mid)
+        bound = bot.s.find(topic=topic)
+        created = bound and bound["tid"] == form.created_tid
+        rows = bot.quick.rows(form.created_tid) if created else []
+        delivered = await bot.tg.panel(topic, status, rows, mid)
+        if created:
+            bot.quick.attach(form.created_tid, topic, delivered, rows)
         return
     if op in ("refresh", "projects"):
         form.projects = await available_projects(bot)

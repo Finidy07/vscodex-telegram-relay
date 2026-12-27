@@ -180,6 +180,108 @@ requires_openai_auth = false
             text = "".join(p["delta"] for p in deltas if p["turnId"] == event["turnId"])
             self.assertEqual(text, f"before_{n} after_{n}.")
 
+    async def test_stopped_queue_can_be_edited_and_explicitly_resumed(self):
+        import bot
+        import i18n
+        from storage import Store
+
+        self.addCleanup(bot.Bot.select_language, i18n.language())
+        self.enterContext(patch("codex_link.STATE", self.sock.parent.parent))
+        self.streaming = True
+        tid = self.thread
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        store.remember(tid, "Project", bot.now())
+        store.db.execute("UPDATE dialogs SET topic=14")
+        tg = AsyncMock(owner=123, bot_id=42)
+        tg.send.return_value = 81
+        client = bot.Bot(tg, self.observer, store)
+        row = store.dialog(tid)
+        self.assertIs((await request(self.sock, {"op": "list"}))["canResumeQueue"], True)
+        await self.owner._call("turn/start", threadId=tid, input=[dict(type="text", text="initial")])
+        first, = await self.wait_for_editor(tid, "item/agentMessage/delta", 1)
+        a = await self.observer.enqueue(tid, "queued_a")
+        b = await self.observer.enqueue(tid, "queued_b")
+        resume = {"op": "resume_queue", "threadId": tid, "submissionId": a}
+        self.assertEqual((await request(self.sock, resume))["error"], "stale")
+        await client.post(tid, "Progress", dialog=True, toolbar=True)
+        await client.quick.refresh()
+        buttons = tg.set_buttons.await_args.args[1]
+        self.assertIn("Очередь · 2", str(buttons))
+        stop = buttons[0][0][1]
+        self.assertTrue(stop.startswith("halt:"))
+        self.assertIn("паузе", await client.quick_action(row, stop, 81))
+        stopped, = await self.wait_for_editor(tid, "turn/completed", 1)
+        self.assertEqual(stopped["turn"]["status"], "interrupted")
+        self.assertEqual(client.queue.marker(tid)["turn"], first["turnId"])
+        client = bot.Bot(tg, self.observer, store)
+        await client.quick.refresh()
+        self.assertTrue(client.queue.paused(tid))
+        self.assertTrue(await client.queue.change(tid, await client.queue.items(tid), "edit", b, "edited_b"))
+        self.assertTrue(await client.queue.change(tid, await client.queue.items(tid), "up", b))
+        self.assertEqual((await request(self.sock, resume))["error"], "stale")
+        self.assertEqual([q["id"] for q in await self.owner.queued(tid)], [b, a])
+        self.assertEqual(len(self.requests), 1)
+        resume["submissionId"] = b
+        action = tg.set_buttons.await_args.args[1][0][0][1]
+        self.assertTrue(action.startswith("resume_queue:"))
+        self.assertIn("запущена", await client.quick_action(row, action, 81))
+        self.assertFalse(client.queue.paused(tid))
+        self.assertIn("устарела", await client.quick_action(row, action, 81))
+        await self.wait_for_editor(tid, "item/agentMessage/delta", 2)
+        self.assertEqual((await request(self.sock, resume))["error"], "stale")
+        self.release.set()
+        done = await self.wait_for_editor(tid, "turn/completed", 3)
+        self.assertEqual([p["turn"]["status"] for p in done], ["interrupted", "completed", "completed"])
+        self.assertEqual((await request(self.sock, resume))["error"], "stale")
+        self.assertEqual(await self.owner.queued(tid), [])
+        self.assertEqual(len(self.requests), 3)
+        await self.check_editor_messages(tid, ["initial", "edited_b", "queued_a"])
+
+    async def test_stop_with_empty_queue_then_clear_add_and_restart_editor(self):
+        import bot
+        import i18n
+        from storage import Store
+
+        self.addCleanup(bot.Bot.select_language, i18n.language())
+        self.enterContext(patch("codex_link.STATE", self.sock.parent.parent))
+        tid = self.thread
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        store.remember(tid, "Project", bot.now())
+        store.db.execute("UPDATE dialogs SET topic=14")
+        tg = AsyncMock(owner=123, bot_id=42)
+        tg.send.return_value = 40
+        client = bot.Bot(tg, self.observer, store)
+        self.streaming = True
+        await self.owner._call("turn/start", threadId=tid, input=[dict(type="text", text="before_stop")])
+        first, = await self.wait_for_editor(tid, "item/agentMessage/delta", 1)
+        self.assertEqual(await client.send_live(14, tid, "stop", (self.sock, first["turnId"]), "", None), "ok")
+        await self.wait_for_editor(tid, "turn/completed", 1)
+        self.assertTrue(client.queue.paused(tid))
+        await client.queue_text(14, tid, None, "to_clear", 39)
+        self.assertIn("паузе", tg.send.await_args.args[1])
+        self.assertTrue(await client.queue.change(tid, await client.queue.items(tid), "clear"))
+        self.assertEqual(await self.owner.queued(tid), [])
+        await self.owner.close()
+        self.owner = RecordingEditor(self.owner.binary)
+        await self.owner.open()
+        self.addAsyncCleanup(self.owner.close)
+        await self.owner._call("thread/resume", threadId=tid)
+        client = bot.Bot(tg, self.observer, store)
+        await client.compose(store.dialog(tid), {"text": "first_after_stop", "date": bot.now(), "message_id": 41})
+        await asyncio.sleep(10)
+        self.assertEqual(len(self.requests), 1)
+        queued, = await self.owner.queued(tid)
+        self.assertEqual(queued["input"][0]["text"], "first_after_stop")
+        action = tg.send.await_args.args[2][0][0][1]
+        self.assertIn("запущена", await client.quick_action(store.dialog(tid), action, 40))
+        self.release.set()
+        await self.wait_for_editor(tid, "turn/completed", 1)
+        self.assertEqual(len(self.requests), 2)
+        self.assertIn(b"first_after_stop", self.requests[1])
+        self.assertNotIn(b"to_clear", self.requests[1])
+
     async def test_steer_on_open_stream(self):
         self.streaming = True
         tid = self.thread
@@ -432,6 +534,7 @@ requires_openai_auth = false
     async def test_first_message_in_unbound_topic_keeps_reply_and_editor_title(self):
         import bot
         import i18n
+        from formatting import literal
         from storage import Store
 
         self.addCleanup(bot.Bot.select_language, i18n.language())
@@ -476,7 +579,9 @@ requires_openai_auth = false
         tg.send.assert_awaited_once()
         self.assertEqual(tg.send.await_args.args[0], 88)
         self.assertIn("after_2.", tg.send.await_args.args[1])
-        self.assertNotIn("first_topic", tg.send.await_args.args[1])
+        header, _, body = tg.send.await_args.args[1].partition("\n\n")
+        self.assertIn(literal("first_topic"), header)
+        self.assertNotIn(literal("first_topic"), body)
 
     async def test_set_model_applies_to_next_queued_turn(self):
         self.streaming = True

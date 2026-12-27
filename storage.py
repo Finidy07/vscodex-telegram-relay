@@ -24,8 +24,10 @@ def safe(text):
     return _SECRET.sub("•••", text).replace("\x00", "")
 
 
-def name(row):
-    title = row.get("name") or tr("Диалог ", "Chat ") + row["id"][-6:]
+def name(row, *, fallback=""):
+    title = row.get("name")
+    title = title.strip() if isinstance(title, str) else ""
+    title = title or fallback or tr("Диалог ", "Chat ") + row["id"][-6:]
     directory = Path(row.get("cwd") or "").name
     return safe(" · ".join(filter(None, (directory, " ".join(title.split())))))[:82]
 
@@ -62,6 +64,19 @@ _INTERNAL = re.compile(
 _PRIVATE_INPUT = re.compile(
     r"(?im)^\s*(?:/unlock\b|/start\s+\S+|[0-9]{6}\s*$)|otpauth://"
     r"|\b(?:пароль|секрет|токен|otp|totp|код входа)\s*[:=]\s*\S+")
+
+
+def preview_title(text):
+    """Keep only a short first line. Check the entire input before truncating it."""
+    if not isinstance(text, str):
+        return ""
+    text = text.replace("\x00", "").strip()
+    if (not text or text.startswith(("/", "# Context from my IDE", "<", "```"))
+            or _INTERNAL.search(text) or _PRIVATE_INPUT.search(text)
+            or _SECRET.search(text) or re.search(r"\b[0-9]{6}\b", text)):
+        return ""
+    line = " ".join(text.splitlines()[0].split())
+    return line if len(line) <= 56 else line[:55].rstrip() + "…"
 
 
 def user_text(item):
@@ -222,3 +237,10 @@ class Store:
 
     def was_form(self, tid, topic, mid):
         return bool(self.seen(tid, f"form:{topic}:{mid}"))
+
+    def queue_receipts(self):
+        return {int(key.split(":")[1]): json.loads(value)
+                for key, value in self.db.execute("SELECT k,v FROM kv WHERE k GLOB 'receipt:*'")}
+
+    def forget_receipt(self, mid):
+        self.db.execute("DELETE FROM kv WHERE k=?", ("receipt:" + str(mid),))

@@ -49,9 +49,9 @@ def keyboard(rows, username=None):
                 button["callback_data"] = key
             if op in ("steer", "dialogs"):
                 button["style"] = "primary"
-            elif (op == "pick" and ":run:" in key) or (op == "q" and key.endswith(":send")):
+            elif op == "resume_queue" or (op == "pick" and ":run:" in key) or (op == "q" and key.endswith(":send")):
                 button["style"] = "success"
-            elif op == "stop" and arg:
+            elif op in ("stop", "halt") and arg:
                 button["style"] = "danger"
             result.append(button)
         buttons.append(result)
@@ -225,6 +225,14 @@ class Telegram(BotAPI):
             data.pop("reply_parameters", None)
         if pieces:
             return sent["message_id"]
+
+    async def set_buttons(self, message_id, rows):
+        try:
+            await self.output("editMessageReplyMarkup", message_id=message_id,
+                              reply_markup=keyboard(rows, self.username))
+        except ApiError as exc:
+            if not exc.unchanged:
+                raise
 
     async def clear_buttons(self, message_id):
         try:

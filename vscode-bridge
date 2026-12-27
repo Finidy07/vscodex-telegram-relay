@@ -318,7 +318,8 @@ class Bridge:
     def request(self, req):
         if req == {"op": "list"}:
             with self.state:
-                result = {"active": self.active.copy(), "known": list(self.known), "canSetModel": True}
+                result = {"active": self.active.copy(), "known": list(self.known),
+                          "canSetModel": True, "canResumeQueue": True}
                 if self.compactions:
                     result["compactions"] = {tid: item.copy() for (tid, _), item in self.compactions.items()}
                 return result
@@ -337,14 +338,22 @@ class Bridge:
             return failure("stale")
         if isinstance(req, dict) and req.get("op") == "answer":
             return self.answer(req)
-        if isinstance(req, dict) and req.get("op") in ("locate", "resume"):
+        if isinstance(req, dict) and req.get("op") in ("locate", "resume", "resume_queue"):
             thread = req.get("threadId")
-            if (set(req) != {"op", "threadId"} or not isinstance(thread, str)
+            keys = {"op", "threadId"}
+            if req["op"] == "resume_queue":
+                keys.add("submissionId")
+                submission = req.get("submissionId")
+                if not isinstance(submission, str) or not submission.strip() or len(submission) > 256:
+                    return failure("rejected")
+            if (set(req) != keys or not isinstance(thread, str)
                     or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", thread)):
                 return failure("rejected")
             if not self.loading.acquire(blocking=False):
                 return failure("busy")
             try:
+                if req["op"] == "resume_queue":
+                    return self.resume_queue(thread, submission, time.monotonic() + TIMEOUT)
                 resume = req["op"] == "resume"
                 return self.load(thread, resume, time.monotonic() + (NEW_TIMEOUT if resume else TIMEOUT))
             except RpcFailure as exc:
@@ -523,6 +532,29 @@ class Bridge:
         with self.state:
             self.remember(thread)
         return {"ok": True, "status": "resumed"}
+
+    def resume_queue(self, tid, submission, end):
+        # Never substitute a different submission if the displayed head went away.
+        with self.state:
+            cwd = self.known.get(tid)
+            if not cwd or tid in self.active:
+                return failure("stale")
+        info = self._rpc("thread/read", {"threadId": tid, "includeTurns": False}, end).get("thread")
+        if self.check_project(info, tid) != "idle":
+            return failure("stale")
+        head = self._rpc("thread/queue/list", {"threadId": tid, "limit": 1}, end).get("data")
+        if (not isinstance(head, list) or not head or not isinstance(head[0], dict)
+                or head[0].get("id") != submission):
+            return failure("stale")
+        with self.state:
+            if self.known.get(tid) != cwd or tid in self.active:
+                return failure("stale")
+        params = {"threadId": tid, "queuedSubmissionId": submission}
+        turn = self._rpc("thread/queue/start", params, end, (tid, None)).get("turn")
+        if (not isinstance(turn, dict) or not isinstance(turn.get("id"), str) or not turn["id"].strip()
+                or turn.get("status") not in ("inProgress", "completed")):
+            return failure("rejected")
+        return {"ok": True}
 
     def set_model(self, tid, model, effort, end):
         # Only the owning process can configure future turns in an already loaded chat.

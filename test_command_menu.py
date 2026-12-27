@@ -18,7 +18,7 @@ class CommandMenu(unittest.IsolatedAsyncioTestCase):
         self.scope = {"type": "chat", "chat_id": 42}
 
     def test_commands_follow_language_and_authentication(self):
-        names = "menu home dialogs new model active limits history draft settings language".split()
+        names = "menu home dialogs new model active stop queue limits history draft settings language".split()
         for language in ("ru", "en"):
             i18n.set_language(language)
             commands = ui.bot_commands(True)
@@ -66,7 +66,7 @@ class CommandMenu(unittest.IsolatedAsyncioTestCase):
 class CommandRouting(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.addCleanup(bot.Bot.select_language, i18n.language())
-        self.enterContext(patch("bot.active_sessions", return_value={}))
+        self.active = self.enterContext(patch("bot.active_sessions", return_value={}))
         self.store = Store(":memory:")
         self.addCleanup(self.store.db.close)
         self.store.put("language", "en")
@@ -78,11 +78,11 @@ class CommandRouting(unittest.IsolatedAsyncioTestCase):
         self.client.home = 7
         self.client.compose = AsyncMock()
 
-    async def dispatch(self, text, topic=9, *, tap=False):
+    async def dispatch(self, text, topic=9, *, tap=False, sender=42):
         msg = {"date": bot.now(), "message_thread_id": topic, "message_id": 31,
-               "chat": {"type": "private", "id": 42}, "from": {"id": 2 if tap else 42}}
+               "chat": {"type": "private", "id": 42}, "from": {"id": 2 if tap else sender}}
         if tap:
-            await self.client.handle({"callback_query": {"id": "q", "from": {"id": 42},
+            await self.client.handle({"callback_query": {"id": "q", "from": {"id": sender},
                                                         "message": msg, "data": text}})
         else:
             await self.client.handle({"message": dict(msg, text=text)})
@@ -104,10 +104,63 @@ class CommandRouting(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(begin.await_args.args[1]["tid"], "A")
             await self.dispatch("/model")
             self.assertTrue(begin.await_args.kwargs["edit_model"])
-            for command in ("/new", "/model", "/history", "/draft"):
+            for command in ("/new", "/model", "/stop", "/queue", "/history", "/draft"):
                 await self.dispatch(command, topic=1)
                 self.assertIn("Open a chat topic", self.tg.send.await_args.args[1])
         self.client.compose.assert_not_awaited()
+
+    def active_turn(self):
+        self.active.return_value = {"A": ("socket", "turn")}
+        self.enterContext(patch("codex_link.active_sessions", self.active))
+        return self.enterContext(patch("codex_link.request", return_value={"ok": True}))
+
+    async def test_stop_requires_owner_confirmation_in_original_topic_once(self):
+        rpc = self.active_turn()
+        self.store.remember("B", "Another chat", bot.now())
+        self.store.db.execute("UPDATE dialogs SET topic=10 WHERE tid='B'")
+        await self.dispatch("/stop@relaybot")
+        _, question, rows = self.tg.send.await_args.args
+        self.assertIn("Stop the current task", question)
+        stop = rows[0][0][1]
+        await self.dispatch(stop, tap=True, sender=99)
+        await self.dispatch(stop, topic=10, tap=True)
+        rpc.assert_not_awaited()
+        await self.dispatch(stop, tap=True)
+        await self.dispatch(stop, tap=True)
+        rpc.assert_awaited_once_with("socket", {"op": "stop", "threadId": "A", "turnId": "turn"})
+        self.client.compose.assert_not_awaited()
+        self.client.codex.enqueue.assert_not_awaited()
+        self.client.codex.remove_queued.assert_not_awaited()
+
+    async def test_stop_cannot_interrupt_a_later_task(self):
+        rpc = self.active_turn()
+        for case in ("cancel", "expiry", "changed"):
+            await self.dispatch("/stop")
+            stop, cancel = (data for _, data in self.tg.send.await_args.args[2][0])
+            if case == "cancel":
+                await self.dispatch(cancel, tap=True)
+            elif case == "changed":
+                self.active.return_value = {"A": ("socket", "next")}
+            with patch("bot.now", return_value=bot.now() + (bot.LIFETIME + 1 if case == "expiry" else 0)):
+                await self.dispatch(stop, tap=True)
+            rpc.assert_not_awaited()
+
+    async def test_stop_when_idle_unlinked_unauthorized_or_locked(self):
+        await self.dispatch("/stop", sender=99)
+        self.tg.send.assert_not_awaited()
+        await self.dispatch("/stop", topic=88)
+        self.assertIn("Open a chat topic", self.tg.send.await_args.args[1])
+        self.active.assert_not_awaited()
+        await self.dispatch("/stop")
+        self.assertIn("No active task", self.tg.send.await_args.args[1])
+        self.client.session = Mock()
+        self.client.session.remaining.return_value = 0
+        self.client.session.attempts.return_value = (5, 0)
+        await self.dispatch("/stop")
+        self.assertIn("/unlock", self.tg.panel.await_args.args[1])
+        self.active.assert_awaited_once()
+        self.client.compose.assert_not_awaited()
+        self.assertFalse(self.client.drafts)
 
     async def test_general_can_open_a_chat_and_follow_the_link(self):
         self.store.unbind("A", 9)

@@ -58,7 +58,8 @@ class ProtocolTests(unittest.TestCase):
         self.b.observe(json.dumps({"id": "editor", "result": {"thread": {"id": "thread2",
                             "turns": [{"id": "turn3", "status": "inProgress"}]}}}))
         self.assertEqual(self.b.request({"op": "list"}),
-                         {"active": {"thread1": "turn2", "thread2": "turn3"}, "known": [], "canSetModel": True})
+                         {"active": {"thread1": "turn2", "thread2": "turn3"}, "known": [],
+                          "canSetModel": True, "canResumeQueue": True})
         for msg in (STEER, STOP, {**STOP, "threadId": "thread2", "turnId": "turn2"}):
             self.assertEqual(self.b.request(msg), {"ok": False, "error": "stale"})
         self.b.observe(json.dumps(event("completed", turn="turn2")))
@@ -284,7 +285,9 @@ class ResumeTests(unittest.TestCase):
             bridge.remember({"id": self.tid, "cwd": str(previous_cwd)})
         calls = []
 
-        def rpc(method, params, end):
+        def rpc(method, params, end, pair=None):
+            if method == "thread/queue/start":
+                self.assertEqual(pair, (self.tid, None))
             calls.append((method, params))
             self.assertLessEqual(len(calls), len(replies), method)
             if activate and method == "thread/read":
@@ -316,6 +319,42 @@ class ResumeTests(unittest.TestCase):
                 result, calls = self.dialog({"op": "resume", "threadId": self.tid}, self.read, reply)
                 self.assertEqual(result, {"ok": True, "status": "resumed"})
                 self.assertEqual(calls, [self.read_call, self.resume_call])
+
+    def test_resume_queue_only_starts_the_selected_head_once(self):
+        req = {"op": "resume_queue", "threadId": self.tid, "submissionId": "head"}
+        head = {"data": [{"id": "head"}]}
+        for reply, expected in (({"turn": {"id": "abc", "status": "inProgress"}}, {"ok": True}),
+                                ({"turn": {"id": "abc", "status": "completed"}}, {"ok": True}),
+                                (MODULE["RpcFailure"]("timeout"), {"ok": False, "error": "timeout"}),
+                                ({}, {"ok": False, "error": "rejected"})):
+            result, calls = self.dialog(req, self.loaded, head, reply, previous_cwd=self.cwd)
+            self.assertEqual(result, expected)
+            self.assertEqual(calls, [
+                self.read_call,
+                ("thread/queue/list", {"threadId": self.tid, "limit": 1}),
+                ("thread/queue/start", {"threadId": self.tid, "queuedSubmissionId": "head"})])
+
+    def test_resume_queue_rejects_stale_unloaded_and_foreign_chats(self):
+        req = {"op": "resume_queue", "threadId": self.tid, "submissionId": "head"}
+        for extra in ({"submissionId": ""}, {"submissionId": None}, {"submissionId": "a"*257},
+                      {"submissionId": []}, {"text": "replacement"}, {"cwd": str(self.cwd)}):
+            self.assertEqual(self.dialog({**req, **extra}, previous_cwd=self.cwd),
+                             ({"ok": False, "error": "rejected"}, []))
+        self.assertEqual(self.dialog(req), ({"ok": False, "error": "stale"}, []))
+        for change in ({"status": {"type": "active"}}, {"status": {"type": "notLoaded"}},
+                       {"archived": True}, {"canAcceptDirectInput": False}, {"cwd": str(self.other_cwd)}):
+            result, calls = self.dialog(req, {"thread": {**self.loaded["thread"], **change}},
+                                        previous_cwd=self.cwd)
+            self.assertFalse(result["ok"])
+            self.assertEqual(calls, [self.read_call])
+        for head in ([], [{"id": "changed"}, {"id": "head"}], [None], None):
+            result, calls = self.dialog(req, self.loaded, {"data": head}, previous_cwd=self.cwd)
+            self.assertEqual(result["error"], "stale")
+            self.assertEqual(len(calls), 2)
+        result, calls = self.dialog(req, self.loaded, {"data": [{"id": "head"}]},
+                                    previous_cwd=self.cwd, activate=True)
+        self.assertEqual(result["error"], "stale")
+        self.assertEqual(len(calls), 2)
 
     def test_set_model_changes_only_future_model_and_effort(self):
         params = {"threadId": self.tid, "model": "sample", "effort": "medium"}
@@ -682,7 +721,8 @@ class AdapterTests(unittest.TestCase):
             for p, mask in ((path, 0o600), (path.parent, 0o700), (self.root, 0o700)):
                 self.assertEqual(p.stat().st_mode & 0o777, mask)
             echo(json.dumps(event()).encode() + b"\n")
-            self.assertEqual(rpc({"op": "list"}), {"active": {"thread1": "turn1"}, "known": [], "canSetModel": True})
+            self.assertEqual(rpc({"op": "list"}), {"active": {"thread1": "turn1"}, "known": [],
+                                                    "canSetModel": True, "canResumeQueue": True})
             self.assertEqual(rpc(STEER), {"ok": True})
             self.assertEqual(rpc(STOP), {"ok": True})
             echo(b'{"id":"extension-request:42","result":{}}\r\n')
@@ -692,7 +732,8 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(rpc(STOP)["error"], "stale")
             echo(json.dumps({"method": "thread/started", "params": {"thread": {
                 "id": "thread1", "cwd": CWD}}}).encode() + b"\n")
-            self.assertEqual(rpc({"op": "list"}), {"active": {}, "known": ["thread1"], "canSetModel": True})
+            self.assertEqual(rpc({"op": "list"}), {"active": {}, "known": ["thread1"],
+                                                    "canSetModel": True, "canResumeQueue": True})
             self.assertEqual(rpc(MODELS), {"ok": True, "models": [CATALOG]})
             self.assertEqual(rpc({**NEW, "effort": "low"}), {"ok": False, "error": "unavailable"})
             self.assertEqual(rpc(NEW), {"ok": True, "threadId": "new-dialog"})

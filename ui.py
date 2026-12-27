@@ -29,6 +29,8 @@ def bot_commands(totp_enabled):
         ("new", tr("Новый диалог в текущем проекте", "Start a new chat in this project")),
         ("model", tr("Выбрать модель и силу размышления", "Change the model and effort for this chat")),
         ("active", tr("Показать активные задачи", "Show active tasks")),
+        ("stop", tr("Остановить текущую задачу с подтверждением", "Stop the current task after confirmation")),
+        ("queue", tr("Посмотреть или изменить очередь диалога", "View or edit this chat's queue")),
         ("limits", tr("Показать остаток лимитов и время сброса", "Check remaining quota and reset times")),
         ("history", tr("История текущего диалога", "Show recent messages in this chat")),
         ("draft", tr("Вернуть кнопки последнего черновика", "Show the latest draft controls")),
@@ -114,8 +116,11 @@ def queue_buttons(key, active):
     return [buttons]
 
 
-def controls(row, active, confirm_send=False):
-    if not confirm_send:
+def controls(row, active, confirm_send=False, *, resume=None):
+    if resume:
+        hint = tr("⏸ Очередь на паузе. Можно изменить или удалить сообщения. Для запуска нажмите **Продолжить**.",
+                  "⏸ Queue paused. Edit or remove messages, then tap **Resume** to start.")
+    elif not confirm_send:
         hint = tr("Текст сразу попадёт в очередь. Пока сообщение ожидает отправки, его можно отменить.",
                   "Messages go straight to the queue. You can cancel a message while it is waiting.")
         if active:
@@ -133,7 +138,9 @@ def controls(row, active, confirm_send=False):
     rows = [[(tr("История", "History"), "history"), (tr("Очередь", "Queue"), "queue")],
             [(tr("＋ Новый диалог", "＋ New chat"), "new"), (mute, "mute")],
             [(tr("Модель и уровень", "Model and effort"), "model")]]
-    if active:
+    if resume:
+        rows.append([(tr("▶ Продолжить", "▶ Resume"), resume)])
+    elif active:
         rows.append([(tr("Остановить задачу", "Stop task"), "stop")])
     else:
         rows.append([(tr("↥ Загрузить в Codex", "↥ Load in Codex"), "load")])
@@ -151,6 +158,8 @@ def compaction_notice():
 
 def load_status(state, waiting=False):
     message = {
+        "paused": tr("⏸ Очередь на паузе. Для запуска нажмите «Продолжить».",
+                     "⏸ Queue paused. Tap Resume to start."),
         "resumed": tr("Диалог загружен в Codex.", "Chat loaded in Codex."),
         "active": tr("Задача выполняется.", "Task in progress."),
         "idle": tr("Диалог уже загружен в Codex.", "Chat already loaded in Codex."),

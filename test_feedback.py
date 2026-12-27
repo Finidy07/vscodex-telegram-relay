@@ -51,6 +51,22 @@ class Feedback(unittest.IsolatedAsyncioTestCase):
         self.tg.panel.assert_awaited_once()
         self.assertIn("Chat loaded", self.tg.panel.await_args.args[1])
         self.assertEqual(self.tg.panel.await_args.args[3], 15)
+        self.editor.queued.return_value = [{"id": "submitted"}]
+        await self.client.refresh_tickets()
+        self.tg.call.assert_not_awaited()
+        self.editor.queued.return_value = []
+        await self.client.refresh_tickets()
+        self.tg.call.assert_awaited_once_with("deleteMessage", message_id=16)
+
+    async def test_confirmation_with_load_error_stays_visible(self):
+        self.editor.enqueue.return_value = "submitted"
+        self.editor.queued.return_value = []
+        key = self.client.draft(9, "A", "write", None, "test")
+        with patch("bot.ensure_loaded", return_value="offline"):
+            await self.client.buttons(9, self.row, "enqueue:" + key)
+        await self.client.refresh_tickets()
+        self.tg.call.assert_not_awaited()
+        self.assertIn("offline", self.tg.panel.await_args.args[1])
 
     async def test_unconfirmed_queue_action_never_claims_success(self):
         self.editor.enqueue.side_effect = TimeoutError()

@@ -20,11 +20,15 @@ from codex_link import (STATE, Observer, Rejected, active_sessions, active_compa
 import limits
 import i18n
 from i18n import tr
-from storage import PAGE_SIZE, Store, name, safe, visible, public_items, fingerprint, after_steer, from_relay
+from storage import (PAGE_SIZE, Store, name, safe, visible, public_items, fingerprint, after_steer,
+                     from_relay, preview_title)
 from formatting import literal
 import ui
 import new_dialog
 from questions import Inbox
+from chat_controls import ChatControls
+from queue_editor import QueueEditor
+from queue_ops import ChatQueue
 from ui import HOME, PANEL, CONTROLS
 from telegram_api import Telegram, ApiError, authorized
 import settings
@@ -82,11 +86,16 @@ class Bot:
 
         self.retry_topics = 0
         self.inbox = Inbox(self)
+        self.queue = ChatQueue(self)
+        self.queue_editor = QueueEditor(self)
+        self.quick = ChatControls(self)
 
     def forget(self, tid, topic):
         self.pending_loads.pop(tid, None)
         self.s.unbind(tid, topic)
         self.inbox.forget(topic)
+        self.queue_editor.forget(topic)
+        self.quick.forget(tid)
         self.new_prompts.pop(topic, None)
         self.presets.pop(topic, None)
         self.drafts = {k: v for k, v in self.drafts.items() if v[1] != topic}
@@ -124,7 +133,8 @@ class Bot:
                     else:
                         logging.warning("Topic rename postponed (%s)", exc.code)
 
-    async def post(self, tid, body, rows=None, quiet=False, *, reply=None):
+    async def post(self, tid, body, rows=None, quiet=False, *, reply=None, dialog=False,
+                   toolbar=False, question=False):
         async with self.topic_lock:
             for attempt in range(2):
                 row = self.s.dialog(tid)
@@ -136,12 +146,17 @@ class Bot:
                     self.s.put("label:" + str(topic), label)
                 try:
                     target = reply.get("mid") if reply and reply["topic"] == topic else None
-                    mid = await self.tg.send(topic, body, rows, quiet, reply_to=target)
+                    if toolbar:
+                        rows = self.quick.rows(tid, question)
+                    text = ui.dialog_message(row, body) if dialog else body
+                    mid = await self.tg.send(topic, text, rows, quiet, reply_to=target)
                 except ApiError as exc:
                     if not exc.missing_topic or attempt:
                         raise
                     self.forget(tid, topic)
                     continue
+                if toolbar:
+                    self.quick.attach(tid, topic, mid, rows, question)
                 self.s.touch(tid)
                 await self.trim()
                 return topic, mid
@@ -282,13 +297,23 @@ class Bot:
         logging.info("Telegram ready. Private topics enabled. Observer online.")
 
     def index(self, data):
+        since = self.s.get("my_messages") if self.s.get("relay", True) else None
         for row in data:
             if row.get("source") == "vscode" and not row.get("parentThreadId"):
-                self.s.remember(row["id"], name(row), row["updatedAt"])
+                tid = row["id"]
+                fallback = self.s.get("telegram_title:" + tid, "")
+                created = row.get("createdAt")
+                if (not fallback and type(since) is int and since > 0
+                        and type(created) is int and created > 0 and created * 1000 >= since):
+                    linked = self.s.dialog(tid)
+                    if (linked and (linked["topic"] or 0) > 1 and linked["topic"] != self.home
+                            and not linked["muted"]):
+                        fallback = preview_title(row.get("preview"))
+                self.s.remember(tid, name(row, fallback=fallback), row["updatedAt"])
 
     async def scan(self, initial=False):
         stamp = now()
-        for forms in (self.presets, self.new_prompts):
+        for forms in (self.presets, self.new_prompts, self.queue_editor.panels):
             for topic, form in list(forms.items()):
                 if form.expires <= stamp:
                     forms.pop(topic, None)
@@ -298,6 +323,7 @@ class Bot:
         self.pages[0] = page.get("nextCursor")
         self.index(page["data"])
         active = await active_sessions()
+        self.quick.update(active)
         new_store = not self.s.get("initialized")
         cutoff = self.s.get("last_scan", self.started)
         # The app server can drop an active turn before its last items reach the history index.
@@ -337,6 +363,7 @@ class Bot:
     async def observe(self, row, initial, cutoff):
         tid = row["tid"]
         head = self.s.get("head:" + tid)
+        marker = self.queue.marker(tid)
         cursor = None
         turns = []
         while True:
@@ -362,6 +389,15 @@ class Bot:
             cursor = page.get("nextCursor")
             if stop or not cursor:
                 break
+        if turns and row["topic"]:
+            latest = turns[0][0]
+            if marker == self.queue.marker(tid) and tid not in self.quick.live:
+                # The history index may still show the turn preceding a stop.
+                if latest.get("status") == "interrupted" and not marker.get("key"):
+                    self.queue.pause(tid, latest["id"])
+                elif head and head == marker.get("turn") and latest.get("status") in ("inProgress", "completed"):
+                    self.queue.active(tid, latest["id"])
+            self.quick.adopt(row, turns)
         for turn, send in reversed(turns):
             follow = self.s.get("follow:" + tid)
             first = after_steer(turn, follow)
@@ -370,7 +406,8 @@ class Bot:
             # once, then include new corrections in the same ongoing turn.
             seeded = since and self.s.get("user_head:" + tid) == [since, turn["id"]]
             for key, body, item in public_items(turn, include_user=bool(since)):
-                pending_questions = item.get("questions") if turn is turns[0][0] and item.get("type") == "agentMessage" else None
+                pending_questions = (item.get("questions") if turn is turns[0][0]
+                                     and item.get("type") == "agentMessage" else None)
                 if self.s.seen(tid, key) and not (pending_questions and (tid, key) in self.inbox.reopen):
                     continue
                 receipt = None
@@ -388,12 +425,11 @@ class Bot:
                         receipt = await self.inbox.history(tid, turn, pending_questions, key, reply=reply)
                     else:
                         quiet = own or (not reply and body.startswith(("**💬", "**💡", "**📋", "**✍️")))
-                        buttons = None if quiet else CONTROLS
-                        if not own and item.get("phase") == "final_answer" and body.rstrip().endswith("?"):
+                        question = not own and item.get("phase") == "final_answer" and body.rstrip().endswith("?")
+                        if question:
                             body = body.replace("**✅ Ответ**", "🟠 **Вопрос от Codex**", 1)
-                            buttons = [[(tr("✎ Ответить", "✎ Reply"), "reply"), (tr("☰ Управление", "☰ Controls"), "controls")]]
-                        topic, mid = await self.post(tid, ui.dialog_message(row, body), buttons,
-                                                     quiet=quiet, reply=reply)
+                        topic, mid = await self.post(tid, body, quiet=quiet, reply=reply, dialog=True,
+                                                     toolbar=not own, question=question)
                         if type(mid) is int:
                             receipt = (topic, mid, now(), quiet)
                 self.s.mark(tid, key, receipt)
@@ -409,7 +445,7 @@ class Bot:
             if not row or self.s.seen(tid, key):
                 continue
             if not row["muted"] and self.s.get("relay", True):
-                await self.post(tid, ui.dialog_message(row, ui.compaction_notice()))
+                await self.post(tid, ui.compaction_notice(), dialog=True, toolbar=True)
             self.s.mark(tid, key)
 
     async def quota(self):
@@ -486,6 +522,10 @@ class Bot:
             await self.tg.send(topic, tr("Пришлите свежее сообщение от 1 до 4096 символов.", "Send a new message of 1 to 4096 characters."), PANEL)
             return
         binding = (await active_sessions()).get(tid)
+        if binding:
+            self.queue.active(tid, binding[1])
+        if self.queue.paused(tid):
+            binding = None
         if not self.s.get("confirm_send", False) and not (self.session and re.fullmatch(r"[0-9]{6}", text)):
             return await self.queue_text(topic, tid, binding, text, msg.get("message_id"))
         key = self.draft(topic, tid, "write", binding, text, msg.get("message_id"))
@@ -502,39 +542,75 @@ class Bot:
                                                 "Delivery unconfirmed. Check the queue and history before retrying."), reply_to=mid)
         key = secrets.token_hex(8)
         ticket = QueueTicket(topic, tid, submitted, fingerprint(text), binding, mid, now() + LIFETIME)
-        self.tickets[key] = ticket
         rows = ui.queue_buttons(key, binding)
         status = tr("🕓 Сообщение добавлено в очередь.", "🕓 Message added to the queue.")
+        paused = self.queue.paused(tid)
+        if paused:
+            rows = self.pause_rows(tid) + rows
+            status += "\n" + ui.load_status("paused")
         notice = self.tg.send(topic, status, rows, True, reply_to=mid)
-        if binding:
-            ticket.panel = await notice
-            return
-        # Loading the project must not depend on Telegram acknowledging the receipt.
-        ticket.panel, info = await asyncio.gather(notice, self.load_dialog(tid, submitted, errors_only=True))
+        if binding or paused:
+            panel, info = await notice, ""
+        else:
+            # Loading the project must not depend on Telegram acknowledging the receipt.
+            panel, info = await asyncio.gather(notice, self.load_dialog(tid, submitted, errors_only=True))
         if info:
-            await self.tg.panel(topic, status + "\n" + info, rows, ticket.panel)
+            panel = await self.tg.panel(topic, status + "\n" + info, rows, panel)
+        elif panel != mid:
+            self.track_receipt(panel, topic, tid, submitted)
+        ticket.panel = panel
+        self.tickets[key] = ticket
+
+    def track_receipt(self, panel, topic, tid, submitted):
+        # Only the bot's own successful queue notices qualify. Never persist draft
+        # text, action keys or a handle that could authorize an editor action.
+        if type(panel) is int and panel > 0 and isinstance(submitted, str) and submitted:
+            self.s.put("receipt:" + str(panel), [topic, tid, submitted, now() + 48 * 3600, 3])
 
     async def refresh_tickets(self):
-        # Drop obsolete actions without creating another message or touching other queue items.
+        # Controls expire independently of delivery. Receipts survive restarts
+        # and lock/unlock, but action keys never do.
+        tickets = list(self.tickets.items())
+        receipts = self.s.queue_receipts()
         queues = {}
-        for key, ticket in list(self.tickets.items()):
-            if ticket.expires > now():
-                if not ticket.panel:
-                    continue
-                if ticket.tid not in queues:
-                    queues[ticket.tid] = {q["id"] for q in await self.codex.queued(ticket.tid)}
-                if ticket.submission in queues[ticket.tid]:
-                    continue
-            if self.tickets.get(key) is ticket:
+        tids = {t.tid for _, t in tickets} | {r[1] for r in receipts.values()}
+        for tid in tids:
+            try:
+                queues[tid] = {q["id"] for q in await self.codex.queued(tid)}
+            except (OSError, Rejected, ValueError, KeyError):
+                continue  # An unreadable queue is not an empty queue.
+        for key, ticket in tickets:
+            gone = ticket.tid in queues and ticket.submission not in queues[ticket.tid]
+            if (gone or ticket.expires <= now()) and self.tickets.get(key) is ticket:
                 self.tickets.pop(key)
-                if ticket.panel:
+                if ticket.panel and (not gone or ticket.panel not in receipts):
                     await self.tg.clear_buttons(ticket.panel)
+        for panel, receipt in receipts.items():
+            topic, tid, submitted, deadline, attempts = receipt
+            # A callback may have repurposed this panel during the queue read.
+            key = "receipt:" + str(panel)
+            if self.s.get(key) != receipt:
+                continue
+            row = self.s.dialog(tid)
+            if deadline <= now() or not row or row["topic"] != topic:
+                self.s.forget_receipt(panel)
+                continue
+            if tid not in queues or submitted in queues[tid]:
+                continue
+            try:
+                await self.tg.call("deleteMessage", message_id=panel)
+            except (ApiError, OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+                if attempts > 1 and (not isinstance(exc, ApiError) or exc.code == 429 or (exc.code or 0) >= 500):
+                    self.s.put(key, [topic, tid, submitted, deadline, attempts - 1])
+                    continue
+            self.s.forget_receipt(panel)
 
     async def queue_action(self, row, op, key, source):
         topic, tid = row["topic"], row["tid"]
         ticket = self.tickets.get(key)
         if (not ticket or ticket.expires <= now() or (ticket.topic, ticket.tid) != (topic, tid)
-                or (ticket.panel and source != ticket.panel) or (op == "promote" and not ticket.binding)):
+                or (ticket.panel and source != ticket.panel)
+                or (op == "promote" and (not ticket.binding or self.queue.paused(tid)))):
             await self.tg.send(topic, tr("Кнопка устарела. Проверьте очередь и историю.",
                                          "Button expired. Check the queue and history."), quiet=True)
             return
@@ -542,12 +618,15 @@ class Bot:
         if op == "promote" and (await active_sessions()).get(tid) != ticket.binding:
             if self.tickets.get(key) is ticket:
                 ticket.binding = None
-                await self.tg.panel(topic, tr("Задача сменилась. Сообщение осталось в очереди, если его ещё не забрали.",
-                                              "The task changed. The message stays queued until picked up."),
-                                    ui.queue_buttons(key, None), source)
+                self.s.forget_receipt(ticket.panel)
+                ticket.panel = await self.tg.panel(
+                    topic, tr("Задача сменилась. Сообщение осталось в очереди, если его ещё не забрали.",
+                              "The task changed. The message stays queued until picked up."),
+                    ui.queue_buttons(key, None), source)
             return
         if self.tickets.pop(key, None) is not ticket:
             return
+        self.s.forget_receipt(ticket.panel)
         try:
             text = await self.change_submission(ticket, op)
         except (OSError, Rejected, ValueError, KeyError):
@@ -619,13 +698,13 @@ class Bot:
             "Нет активного черновика. Перед повторной отправкой проверьте историю и очередь.",
             "No active draft. Check history and the queue before resending."), CONTROLS)
 
-    async def load_dialog(self, tid, submitted=None, *, errors_only=False):
+    async def load_state(self, tid, submitted=None):
         """Defer only a lookup that failed before a resume RPC was sent."""
         async with self.load_lock:
             self.pending_loads.pop(tid, None)
+            if self.queue.paused(tid):
+                return "paused"
             state = await ensure_loaded(tid)
-            if errors_only and state in ("idle", "active", "resumed"):
-                return ""
             if state in RETRY_LOOKUP:
                 try:
                     ids = tuple(q["id"] for q in await self.codex.queued(tid))
@@ -633,7 +712,13 @@ class Bot:
                     ids = ()
                 if ids and (submitted is None or submitted in ids):
                     self.pending_loads[tid] = (now() + LIFETIME, ids)
-            return ui.load_status(state, tid in self.pending_loads)
+            return state
+
+    async def load_dialog(self, tid, submitted=None, *, errors_only=False):
+        state = await self.load_state(tid, submitted)
+        if errors_only and state in ("idle", "active", "resumed"):
+            return ""
+        return ui.load_status(state, tid in self.pending_loads)
 
     async def retry_loads(self):
         for tid in list(self.pending_loads):
@@ -642,7 +727,7 @@ class Bot:
                 if not pending:
                     continue
                 expires, expected = pending
-                if now() >= expires:
+                if now() >= expires or self.queue.paused(tid):
                     self.pending_loads.pop(tid, None)
                     continue
                 try:
@@ -678,22 +763,19 @@ class Bot:
             status = tr("🕓 Добавлено в очередь. ", "🕓 Added to queue. ")
             if not queued:
                 return status + await self.load_dialog(tid, submitted)
-            # A stalled Telegram connection must not delay the editor request.
-            _, outcome = await asyncio.gather(queued(status), self.load_dialog(tid, submitted),
-                                              return_exceptions=True)
-            if isinstance(outcome, (Rejected, OSError, ValueError, KeyError)):
-                outcome = ui.load_status("unconfirmed")
-            elif isinstance(outcome, BaseException):
-                raise outcome
-            return status + outcome
+            return await queued(status, submitted)
         result = await self.send_live(topic, tid, op, binding, text, mid)
         if result == "ok":
-            return tr("⚡ Codex принял корректировку.", "⚡ Codex accepted your correction.") if op == "steer" else tr("⏹ Codex принял запрос остановки.", "⏹ Codex accepted your stop request.")
+            if op == "steer":
+                return tr("⚡ Codex принял корректировку.", "⚡ Codex accepted your correction.")
+            return tr("⏹ Остановка запрошена. Очередь на паузе.", "⏹ Stop requested. Queue paused.")
         if result == "timeout":
             return tr("Нет подтверждения от VS Code. Проверьте диалог перед повтором. Очередь не менялась.", "No confirmation from VS Code. Check the chat before retrying. The queue is unchanged.")
         return tr("Текущая задача сменилась или недоступна. В очередь ничего не отправлено.", "The task changed or is unavailable. Nothing was queued.")
 
     async def send_live(self, topic, tid, op, binding, text, mid):
+        if self.queue.paused(tid):
+            return "stale"
         if op == "steer":
             # Install the marker before the RPC. A reply can arrive before its acknowledgement.
             previous = self.s.get("follow:" + tid)
@@ -701,10 +783,65 @@ class Bot:
             self.s.put("follow:" + tid, marker)
             self.watch[tid] = now() + 90
         result = await live_action(binding, op, tid, text)
+        if op == "stop" and result == "ok":
+            self.queue.pause(tid, binding[1])
+            self.quick.stops.pop(tid, None)
+            self.watch[tid] = now() + 90
         if op == "steer" and result not in ("ok", "timeout"):
             if self.s.get("follow:" + tid) == marker:
                 self.s.put("follow:" + tid, previous)
         return result
+
+    def resume_key(self, tid, items=None):
+        key = "resume_queue:" + self.queue.marker(tid)["key"]
+        return key if items is None else key + ":" + self.queue.snapshot(items)
+
+    def pause_rows(self, tid):
+        return [[(tr("▶ Продолжить", "▶ Resume"), self.resume_key(tid)),
+                 (tr("Очередь", "Queue"), "queue")]]
+
+    async def quick_action(self, row, data, source):
+        op, _, arg = data.partition(":")
+        tid = row["tid"]
+        stale = tr("Кнопка устарела. Проверьте очередь через /queue.",
+                   "Button expired. Check the queue with /queue.")
+        if op == "halt":
+            binding = self.quick.claim(row, source, arg)
+            if not binding:
+                return stale
+            result = await self.send_live(row["topic"], tid, "stop", binding, "", None)
+            if result == "ok":
+                return tr("⏹ Остановка запрошена. Очередь на паузе.", "⏹ Stop requested. Queue paused.")
+            if result == "timeout":
+                return tr("Остановка не подтверждена. Проверьте диалог в VS Code.",
+                          "Stop unconfirmed. Check the chat in VS Code.")
+            return stale
+        if op != "resume_queue":
+            return stale
+        try:
+            result = await self.queue.resume(tid, arg)
+        except (OSError, KeyError, ValueError, Rejected):
+            result = "unconfirmed"
+        if result == "ok":
+            self.watch[tid] = now() + 90
+            return tr("▶ Очередь запущена.", "▶ Queue resumed.")
+        if result == "empty":
+            return tr("Очередь пуста. Добавьте сообщение и нажмите «Продолжить».",
+                      "Queue empty. Add a message and tap Resume.")
+        if result == "reload":
+            return tr("Обновите адаптер в VS Code через Developer: Reload Window. Затем откройте /queue.",
+                      "Run Developer: Reload Window in VS Code, then open /queue.")
+        if result == "stale":
+            return stale
+        if result in ("timeout", "unconfirmed"):
+            return tr("Запуск не подтверждён. Перед повтором проверьте /queue и /history.",
+                      "Start unconfirmed. Check /queue and /history before retrying.")
+        return ui.load_status(result)
+
+    def controls(self, row, active):
+        tid = row["tid"]
+        return ui.controls(row, active, self.s.get("confirm_send", False),
+                           resume=self.resume_key(tid) if self.queue.paused(tid) else None)
 
     async def buttons(self, topic, row, data, source=None):
         op, _, arg = data.partition(":")
@@ -757,7 +894,7 @@ class Bot:
             d = self.s.find(index=int(arg))
             if d:
                 active = d["tid"] in await active_sessions()
-                target, mid = await self.post(d["tid"], *ui.controls(d, active, self.s.get("confirm_send", False)))
+                target, mid = await self.post(d["tid"], *self.controls(d, active))
                 self.s.put("panel:" + str(target), mid)
                 if topic in (None, self.home, 1) or self.s.find(topic=topic) or self.unlinked_topic(topic):
                     await self.panel(topic, tr("**Тема открыта**\n\n", "**Topic opened**\n\n") + literal(ui.label(d)),
@@ -768,7 +905,7 @@ class Bot:
                 if op == "mute":
                     self.s.db.execute("UPDATE dialogs SET muted=1-muted WHERE tid=?", (tid,))
                 d = self.s.dialog(tid)
-                await self.panel(topic, *ui.controls(d, tid in await active_sessions(), self.s.get("confirm_send", False)), source)
+                await self.panel(topic, *self.controls(d, tid in await active_sessions()), source)
             elif op == "reply":
                 hint = tr(
                     "**Ответ для Codex**\n\nНапишите сообщение в эту тему и выберите способ отправки.",
@@ -790,22 +927,15 @@ class Bot:
                 recent = [text for t in reversed(page["data"]) for _, text in visible(t, include_user=include_user)]
                 await self.tg.send(topic, ui.history(row, recent), CONTROLS)
             elif op == "queue":
-                try:
-                    queued = await self.codex.queued(tid)
-                except (Rejected, OSError, ValueError, KeyError):
-                    await self.tg.send(topic, tr("Не удалось проверить очередь. Обновите её перед повторной отправкой.",
-                                                 "Could not check the queue. Refresh it before sending again."), CONTROLS)
-                    return
-                lines = [literal(safe(" ".join(i.get("text", "") for i in q["input"]))[:150]) for q in queued[:8]]
-                await self.tg.send(topic, tr("**В очереди**", "**Queued**") + f"   ·   {len(queued)}" + "".join("\n• " + l for l in lines),
-                                   CONTROLS)
+                await self.queue_editor.show(row, source)
             elif op == "stop" and not arg:
                 binding = (await active_sessions()).get(tid)
                 if not binding:
                     await self.tg.send(topic, tr("Активная задача не найдена.", "No active task found."), PANEL)
                     return
                 key = self.draft(topic, tid, "stop", binding)
-                await self.tg.send(topic, tr("Остановить текущую задачу в этом диалоге?", "Stop the current task in this chat?"),
+                await self.tg.send(topic, tr("Остановить текущую задачу и поставить очередь этого диалога на паузу?",
+                                             "Stop the current task and pause this chat's queue?"),
                                    [[(tr("Да, остановить", "Yes, stop"), "stop:" + key), (tr("Отмена", "Cancel"), "cancel:" + key)]])
             elif op in ("new", "model"):
                 await new_dialog.begin(self, row, edit_model=op == "model")
@@ -814,25 +944,39 @@ class Bot:
             elif op in ("promote", "withdraw"):
                 await self.queue_action(row, op, arg, source)
             elif op in ("steer", "enqueue", "stop", "cancel"):
-                progress = None
-                async def confirm_queue(status):
-                    nonlocal progress
-                    try:
-                        progress = await self.tg.send(topic, status + tr("Подключаюсь к VS Code…",
-                                                                        "Connecting to VS Code…"), quiet=True)
-                    except (ApiError, OSError):
+                progress = receipt = None
+                async def confirm_queue(status, submitted):
+                    nonlocal progress, receipt
+                    if self.queue.paused(tid):
+                        receipt = submitted
+                        return status + ui.load_status("paused")
+                    # A stalled Telegram connection must not delay the editor request.
+                    notice = self.tg.send(topic, status + tr("Подключаюсь к VS Code…",
+                                                             "Connecting to VS Code…"), quiet=True)
+                    progress, state = await asyncio.gather(notice, self.load_state(tid, submitted),
+                                                           return_exceptions=True)
+                    if isinstance(progress, BaseException):
                         logging.warning("Could not display queue progress")
+                    if isinstance(state, (Rejected, OSError, ValueError, KeyError)):
+                        state = "unconfirmed"
+                    elif isinstance(state, BaseException):
+                        raise state
+                    if state in ("idle", "active", "resumed"):
+                        receipt = submitted
+                    return status + ui.load_status(state, tid in self.pending_loads)
                 try:
                     result = await self.apply(topic, tid, op, arg, queued=confirm_queue)
                 except Rejected:
                     result = tr("Codex отклонил запрос. Проверьте диалог в VS Code.", "Codex rejected the request. Check the chat in VS Code.")
                 except (OSError, ValueError, KeyError):
                     result = tr("Нет подтверждения доставки. Проверьте диалог в VS Code перед повтором.", "Delivery unconfirmed. Check the chat in VS Code before retrying.")
-                rows = [[(tr("☰ Управление", "☰ Controls"), "controls")]]
+                rows = self.pause_rows(tid) if self.queue.paused(tid) else [[(tr("☰ Управление", "☰ Controls"), "controls")]]
                 if type(progress) is int:
-                    await self.tg.panel(topic, result, rows, progress)
+                    panel = await self.tg.panel(topic, result, rows, progress)
                 else:
-                    await self.tg.send(topic, result, rows, True)
+                    panel = await self.tg.send(topic, result, rows, True)
+                if receipt and panel != source:
+                    self.track_receipt(panel, topic, tid, receipt)
 
     def lock_prompt(self, rejected=False):
         left, retry = self.session.attempts()
@@ -875,6 +1019,8 @@ class Bot:
 
     def clear_pending(self):
         self.drafts.clear()
+        self.quick.stops.clear()
+        self.queue_editor.clear()
         self.tickets.clear()
         self.new_prompts.clear()
         self.presets.clear()
@@ -980,17 +1126,30 @@ class Bot:
             if row and (query or msg.get("text")):
                 self.s.touch(row["tid"])
         if query:
+            data = query.get("data", "")
+            if row and data.startswith(("halt:", "resume_queue:")):
+                feedback = await self.quick_action(row, data, msg["message_id"])
+                try:
+                    await self.tg.call("answerCallbackQuery", callback_query_id=query["id"], text=feedback[:200])
+                except ApiError:
+                    await self.tg.send(topic, feedback, quiet=True)
+                panel = self.queue_editor.current(row)
+                if panel and panel.mode == "list":
+                    await self.queue_editor.load(panel)
+                return
             try:
                 await self.tg.call("answerCallbackQuery", callback_query_id=query["id"])
             except ApiError:
                 return
-            if query.get("data", "").startswith("preset:"):
-                await new_dialog.preset_tap(self, topic, query["data"], msg["message_id"])
-            elif row and query.get("data", "").startswith("q:"):
-                await self.inbox.tap(row, query["data"], msg["message_id"])
+            if data.startswith("preset:"):
+                await new_dialog.preset_tap(self, topic, data, msg["message_id"])
+            elif row and data.startswith("qe:"):
+                await self.queue_editor.tap(row, data, msg["message_id"])
+            elif row and data.startswith("q:"):
+                await self.inbox.tap(row, data, msg["message_id"])
             elif (row or topic in (None, self.home, 1)
                   or self.unlinked_topic(topic) and msg["message_id"] == self.s.get("panel:" + str(topic))):
-                await self.buttons(topic, row, query.get("data", ""), msg["message_id"])
+                await self.buttons(topic, row, data, msg["message_id"])
         elif msg.get("rich_message") and not msg.get("text"):
             await self.tg.send(topic, tr("Сообщение не отправлено. Пришлите его обычным текстом без сложного оформления.",
                                          "Message not sent. Send it as plain text without rich formatting."))
@@ -1005,6 +1164,9 @@ class Bot:
             if command == "/home":
                 return await self.open_home(topic)
             reply = msg.get("reply_to_message") or {}
+            if not command.startswith("/") and (reply or {}).get("message_id"):
+                if await self.queue_editor.text(row if row else {"topic": topic, "tid": None}, msg):
+                    return
             if (not command.startswith("/") and reply.get("from", {}).get("id") == self.tg.bot_id
                     and self.s.was_form("preset", topic, reply.get("message_id"))):
                 await self.tg.send(topic, tr("Используйте кнопки выбора параметров. Текст не отправлен.",
@@ -1022,7 +1184,7 @@ class Bot:
                 await self.language_menu(topic)
             elif command in ("/dialogs", "/active", "/limits", "/settings"):
                 await self.buttons(topic, row, "dialogs:0" if command == "/dialogs" else command[1:])
-            elif command in ("/new", "/model", "/history", "/draft"):
+            elif command in ("/new", "/model", "/stop", "/queue", "/history", "/draft"):
                 if not row:
                     await self.tg.send(topic, tr("Откройте тему нужного диалога и повторите команду там.",
                                                  "Open a chat topic and repeat the command there."), PANEL, True)
@@ -1097,7 +1259,7 @@ async def main():
             await bot.setup()
         tasks = [asyncio.create_task(job) for job in (
             bot.poll(), bot.command_menu(), bot.periodic(bot.scan, 4), bot.periodic(bot.quota, 60),
-            bot.periodic(bot.compactions, 2),
+            bot.periodic(bot.compactions, 2), bot.periodic(bot.quick.refresh, 3),
             bot.periodic(bot.refresh_names, 60), bot.periodic(bot.inbox.poll, 3),
             bot.periodic(bot.retry_loads, 5), bot.periodic(bot.refresh_tickets, 5), quit_event.wait())]
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)

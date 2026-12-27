@@ -4,8 +4,10 @@ from unittest.mock import AsyncMock, patch
 
 import bot
 import i18n
+from codex_link import Observer
 from questions import Card
 from storage import Store
+from telegram_api import ApiError
 
 
 class AutoQueue(unittest.IsolatedAsyncioTestCase):
@@ -96,16 +98,97 @@ class AutoQueue(unittest.IsolatedAsyncioTestCase):
         await self.dispatch(actions["withdraw"], tap=True)
         self.editor.remove_queued.assert_awaited_once_with("A", "ours")
 
-    async def test_hide_actions_when_taken_by_editor(self):
+    async def test_only_the_queue_receipt_is_deleted_when_taken_by_editor(self):
         actions = await self.submit()
         await self.client.refresh_tickets()
-        self.tg.clear_buttons.assert_not_awaited()
+        self.tg.call.assert_not_awaited()
         self.editor.queued.return_value = []
         await self.client.refresh_tickets()
-        self.tg.clear_buttons.assert_awaited_once_with(55)
+        await self.client.refresh_tickets()
+        self.tg.call.assert_awaited_once_with("deleteMessage", message_id=55)
+        self.tg.clear_buttons.assert_not_awaited()
         await self.dispatch(actions["promote"], tap=True)
         self.live.assert_not_awaited()
         self.editor.remove_queued.assert_not_awaited()
+
+    async def test_expired_controls_do_not_delete_a_waiting_receipt(self):
+        await self.submit()
+        with patch("bot.now", return_value=bot.now() + bot.LIFETIME + 1):
+            await self.client.refresh_tickets()
+            self.tg.clear_buttons.assert_awaited_once_with(55)
+            self.tg.call.assert_not_awaited()
+            self.editor.queued.return_value = []
+            await self.client.refresh_tickets()
+        self.tg.call.assert_awaited_once_with("deleteMessage", message_id=55)
+
+    async def test_restart_recovers_only_the_receipt_not_its_actions(self):
+        actions = await self.submit(10)
+        saved = str(self.store.queue_receipts())
+        self.assertNotIn("hello", saved)
+        self.assertNotIn(actions["withdraw"].partition(":")[2], saved)
+        self.client = bot.Bot(self.tg, self.editor, self.store)
+        self.assertFalse(self.client.tickets)
+        self.editor.queued.side_effect = [TimeoutError(), []]
+        await self.client.refresh_tickets()
+        self.tg.call.assert_not_awaited()
+        await self.client.refresh_tickets()
+        self.tg.call.assert_awaited_once_with("deleteMessage", message_id=55)
+        self.assertFalse(self.store.queue_receipts())
+
+    async def test_callback_results_and_editor_errors_stay_visible(self):
+        for action in ("promote", "withdraw"):
+            actions = await self.submit()
+            await self.dispatch(actions[action], tap=True)
+            self.assertFalse(self.store.queue_receipts())
+        self.load.return_value = "offline"
+        await self.submit(10)
+        self.editor.queued.return_value = []
+        await self.client.refresh_tickets()
+        self.assertFalse(self.store.queue_receipts())
+        self.assertFalse([c for c in self.tg.call.await_args_list if c.args[0] == "deleteMessage"])
+
+    async def test_queue_read_race_does_not_remove_cancellation_result(self):
+        actions = await self.submit()
+
+        async def taken(tid):
+            self.assertEqual(tid, "A")
+            self.editor.queued.side_effect = None
+            await self.dispatch(actions["withdraw"], tap=True)
+            return []
+
+        self.editor.queued.side_effect = taken
+        await self.client.refresh_tickets()
+        self.editor.remove_queued.assert_awaited_once()
+        self.assertFalse(self.store.queue_receipts())
+        self.assertFalse([c for c in self.tg.call.await_args_list if c.args[0] == "deleteMessage"])
+
+    async def test_delete_is_bounded_and_never_resubmits_text(self):
+        self.editor.queued.return_value = []
+        self.tg.call.side_effect = TimeoutError()
+        await self.submit()
+        for _ in range(5):
+            await self.client.refresh_tickets()
+        self.assertEqual(self.tg.call.await_count, 3)
+        self.assertFalse(self.store.queue_receipts())
+        self.editor.enqueue.assert_awaited_once_with("A", "hello")
+        self.tg.call.reset_mock()
+        self.tg.call.side_effect = ApiError({"error_code": 400, "description": "message to delete not found"})
+        await self.submit()
+        await self.client.refresh_tickets()
+        await self.client.refresh_tickets()
+        self.tg.call.assert_awaited_once_with("deleteMessage", message_id=55)
+
+    async def test_queue_listing_follows_pages_and_rejects_bad_cursors(self):
+        stub = AsyncMock()
+        stub._call.side_effect = [
+            {"data":[{"id":"other"}], "nextCursor":"next"},
+            {"data":[{"id":"ours"}], "nextCursor":None}]
+        self.assertEqual(await Observer.queued(stub, "A"), [{"id":"other"}, {"id":"ours"}])
+        self.assertEqual(stub._call.await_args.kwargs["cursor"], "next")
+        for cursor in (False, "", "same"):
+            stub._call.side_effect = [{"data":[], "nextCursor":cursor}] * 2
+            with self.assertRaises(ValueError):
+                await Observer.queued(stub, "A")
 
     async def test_turn_changes_during_removal_or_steering_reply_is_lost(self):
         for result, count in (("stale", 2), ("timeout", 1)):

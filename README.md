@@ -76,21 +76,23 @@ After you choose a language, `/start` opens the dashboard. Use `/language` or **
 | Telegram button | What happens |
 | --- | --- |
 | **Chats** · **Active** | Browse saved or currently active conversations. Each topic shows the dialog name above progress and answers. |
-| **Controls** | Open a topic’s actions. Use **Home** to return to the dashboard. |
+| **Controls** · **More** | Open a topic’s actions. Use **Home** to return to the dashboard. |
 | **Steer now** | Send your draft to the current turn. If that turn has changed, the correction is rejected. The first reply to a matched correction uses a regular notification. |
 | **Add to queue** · **Queue** | Queue the next message once or inspect pending messages. The relay attempts to load an unloaded conversation in a matching editor window. |
 | **Load in Codex** | Resume a saved conversation in the same project. Pending tasks may start. No duplicate prompt is submitted. |
-| **Reply** · **Write a reply** | Answer questions using a suggested option or free text.For long options, read the numbered list and tap the matching button, such as **Option 2**. Tap **Send reply** to confirm. If the task is disconnected, **Add to queue** submits the reply as the next message. Sensitive fields and command approvals stay in VS Code. |
+| **Reply** · **Write a reply** | Answer questions using a suggested option or free text. For long options, read the numbered list and tap the matching button, such as **Option 2**. Tap **Send reply** to confirm. If the task is disconnected, **Add to queue** submits the reply as the next message. Sensitive fields and command approvals stay in VS Code. |
 | **New chat** | From a topic known to the editor, choose a model and reasoning effort. Ultra appears for supporting models. Tap Telegram’s **Reply** on the prompt and enter your task. Review **Model** and **Effort**, then tap **Create and start**. New threads start read-only with approvals on request. |
-| **History** · **Stop task** | View up to three recent messages per side from the available history or interrupt the current turn with **Yes, stop**. |
+| **History** | View up to three recent messages per side from the available history. |
 | **Limits** · **Settings** | Check remaining capacity and reset times. Toggle **Answers and progress**, **My messages** or **Limit changes**. |
 | **Mute** · **Unmute** | Pause or resume delivery for a single topic. |
 
 **By default, plain text in a topic linked to a chat goes directly to the queue.** An idle editor can start work within seconds. The bot handles messages that start with `/` locally. Even unknown commands with arguments stay out of the queue. To send an absolute path, put words before it, for example “Check /srv/project”.
 
-While the message is waiting, **Cancel** removes just that message. During an active task, **Send now** steers that task with the queued text. This may interrupt the current response. The buttons expire after ten minutes, on lock or on service restart. Once the editor picks up the message, cancellation is unavailable. It never stops a running task.
+While the message is waiting, **Cancel** removes just that message. During an active task, **Send now** steers that task with the queued text. This may interrupt the current response. The buttons expire after ten minutes, on lock or on service restart.
 
 To review text first, enable **Settings** → **Confirm sending**. The choice survives restarts. In this mode the bot shows a ten-minute draft with **Add to queue**, **Cancel** and, during an active task, **Steer now**. Answers to questions and new chat launches always require confirmation.
+
+In both modes, the bot removes its temporary “🕓 Message added to the queue” notice once it sees that the message has left the queue. Your original text, replies, errors and the results of **Cancel** and **Send now** stay visible.
 
 **My messages** is off by default. When enabled, new prompts and accepted corrections from VS Code appear silently under **You** across all projects with forwarding enabled. **Answers and progress** and **Mute** apply. Messages submitted through Telegram do not echo back. Use **History** to view earlier text. File attachments and editor context are excluded. Automatic redaction can miss sensitive information.
 
@@ -104,17 +106,29 @@ Markdown tables use [native Telegram tables](https://core.telegram.org/bots/api#
 
 The relay sends one notification when it detects context compaction in a connected editor. It checks every two seconds, so very short events can finish between checks. **Answers and progress** and **Mute** apply to these notices.
 
+### Stop a task and manage the queue
+
+After updating the bridge, run **Developer: Reload Window** once in VS Code. Open a conversation in the project.
+
+- In the Telegram topic, send `/stop` or tap **Stop task**, then confirm with **Yes, stop**. The quick ⏹ **Stop** button sends the request **without confirmation**.
+- Stopping a task pauses the queue for that chat, even across relay restarts. ▶ **Resume** starts the first waiting message as a new task. The interrupted task stays stopped. Even if the queue was empty when you stopped, the next message waits for **Resume**.
+- Send `/queue` or tap the **Queue** count under the latest answer or progress update. In a chat started from **All**, the same controls appear under the launch confirmation until the first update. Use **Model** to change the model or **More** for the full controls.
+
+Select a message number in the list. **Up** and **Down** move it one position. To delete it, tap **Remove** → **Yes, remove**. To remove all waiting messages, use **Clear queue** → **Yes, clear** in the list.
+
+For plain text, tap **Edit** and use Telegram’s **Reply** on the bot’s prompt to send the replacement. A separate message can become a new task. Check the preview and tap **Apply**. Editing does not pause the queue. If the list changes, tap **Refresh** and select the message again.
+
 ### Start a chat from All
 
 1. Open a chat in a local VS Code folder. If only one folder is available, the relay suggests it and the defaults from the editor’s model catalog. The first confirmed launch saves the folder. If that folder is unavailable or open in multiple windows, the relay asks you to choose a project.
 2. To change the default folder or save a model and reasoning effort, open **Settings** → **New chats** in Telegram. Choose the settings and tap **Save**. Use **Clear defaults** to remove the preset.
 3. Send your first message from **All**. When Telegram creates a new private topic, the bot keeps the text as a draft for up to ten minutes. Review the settings or change them for this chat only. Even with saved defaults, you must tap **Create and start**.
 
-The relay sends your first message once and uses the same topic for replies. If the editor supplies a chat title, the topic follows it. The editor may leave the chat unnamed. In a linked topic, `/new` starts a separate chat in the same project.
+The relay sends your first message once and uses the same topic for replies. Until VS Code supplies a title, the bot uses a short excerpt from the first line of your message. If it detects sensitive text, it keeps a generic title. The topic follows the editor title when it becomes available. In a linked topic, `/new` starts a separate chat in the same project.
 
 ### Change the model in an existing chat
 
-After updating the bridge, run **Developer: Reload Window** once in VS Code. In a linked topic, send `/model` or tap **Controls** → **Model and effort**. Choose a model and reasoning effort, then tap **Apply**. The change applies to future turns, including messages still in the queue. A reply already in progress continues with its original settings.
+In a linked topic, send `/model`, tap **Model** or open **Controls** → **Model and effort**. Choose a model and reasoning effort, then tap **Apply**. The change applies to future turns, including messages still in the queue. A reply already in progress continues with its original settings.
 
 ## Configuration
 

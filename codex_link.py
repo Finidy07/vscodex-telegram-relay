@@ -106,11 +106,38 @@ class Observer:
         return data.get("model"), data.get("reasoningEffort")
 
     async def queued(self, thread):
-        return (await self._call("thread/queue/list", threadId=thread))["data"]
+        # A partial page cannot prove that a submission has left the queue.
+        result, cursors = [], set()
+        cursor = None
+        for _ in range(10):
+            page = await self._call("thread/queue/list", threadId=thread, limit=100, cursor=cursor)
+            if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                raise ValueError("Invalid queue page")
+            for item in page["data"]:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
+                    raise ValueError("Invalid queue item")
+                result.append(item)
+            cursor = page.get("nextCursor")
+            if cursor is None:
+                return result
+            if not isinstance(cursor, str) or not cursor.strip() or cursor in cursors:
+                raise ValueError("Invalid queue cursor")
+            cursors.add(cursor)
+        raise ValueError("Queue exceeds page limit")
 
     async def remove_queued(self, thread, submission):
         result = await self._call("thread/queue/delete", threadId=thread, queuedSubmissionId=submission)
         return result["deleted"] is True
+
+    async def edit_queued(self, thread, submission, text):
+        # Omit metadata to preserve the original editor settings and client ID.
+        result = await self._call("thread/queue/update", threadId=thread, queuedSubmissionId=submission,
+                                  input=[dict(type="text", text=text, text_elements=[])])
+        item = result["queuedSubmission"]
+        return item["id"] == submission and len(item["input"]) == 1 and item["input"][0]["text"] == text
+
+    async def reorder_queued(self, thread, order):
+        return await self._call("thread/queue/reorder", threadId=thread, queuedSubmissionIds=order) == {}
 
     async def enqueue(self, thread, text):
         # The submission goes via stdio, never the process list or shell.
@@ -203,6 +230,26 @@ async def project_window(thread):
         except (OSError, ValueError):
             continue
     return matches[0] if len(matches) == 1 else None
+
+
+async def resume_queue(tid, submission):
+    """Only the project window can start a queued item. Never retry a start RPC."""
+    state = await ensure_loaded(tid)
+    if state not in ("idle", "resumed"):
+        return state
+    path = await project_window(tid)
+    if not path:
+        return "offline"
+    try:
+        info = await request(path, {"op": "list"})
+        if not info.get("canResumeQueue"):
+            return "reload"
+        if tid not in info["known"] or tid in info["active"]:
+            return "stale"
+        response = await request(path, {"op": "resume_queue", "threadId": tid, "submissionId": submission})
+        return "ok" if response.get("ok") is True else response.get("error", "rejected")
+    except (OSError, ValueError, KeyError, AttributeError):
+        return "unconfirmed"
 
 
 async def project_sources(observer) -> dict[str, tuple[str, Path]]:

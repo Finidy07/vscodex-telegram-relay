@@ -74,7 +74,7 @@ Use `/start` or `/language` to switch between English and Russian. You can also 
 | **Steer now** | Send your draft to the current turn. If that turn has changed, the correction is rejected. The first reply to a matched correction uses a regular notification. |
 | **Add to queue** · **Queue** | Queue the next message once or inspect pending messages. The relay attempts to load an unloaded conversation in a matching editor window. |
 | **Load in Codex** | Resume a saved conversation in the same project. Pending tasks may start. No duplicate prompt is submitted. |
-| **Reply** · **Write a reply** | Answer questions using a suggested option or free text. Tap **Send reply** to confirm. If the task is disconnected, **Add to queue** submits the reply as the next message. Sensitive fields and command approvals stay in VS Code. |
+| **Reply** · **Write a reply** | Answer questions using a suggested option or free text.For long options, read the numbered list and tap the matching button, such as **Option 2**. Tap **Send reply** to confirm. If the task is disconnected, **Add to queue** submits the reply as the next message. Sensitive fields and command approvals stay in VS Code. |
 | **New chat** | From a topic known to the editor, choose a model and reasoning effort. Ultra appears for supporting models. Tap Telegram’s **Reply** on the prompt and enter your task. Review **Model** and **Effort**, then tap **Create and start**. New threads start read-only with approvals on request. |
 | **History** · **Stop task** | View up to three recent messages or interrupt the current turn with **Yes, stop**. |
 | **Limits** · **Settings** | Check remaining capacity and reset times. Toggle **Answers and progress** or **Limit changes**. |
@@ -101,21 +101,25 @@ Restart the service after editing settings. To change the bot, owner or token, s
 
 ### Optional authenticator codes (TOTP)
 
+For an existing installation, [update the service](#maintenance) first, including the `install.py` step. Your pairing is preserved.
+
 After pairing, run these commands from the checkout in a private WSL terminal.
 
 ```bash
-systemctl --user stop vscodex-telegram-relay.service
-/usr/bin/python3 -B configure.py --totp enable --hours 12
+systemctl --user stop vscodex-telegram-relay.service &&
+/usr/bin/python3 -B configure.py --totp enable --hours 12 &&
 systemctl --user start vscodex-telegram-relay.service
 ```
 
+If setup fails, the service stays stopped. Fix the issue and repeat the commands.
+
 1. Scan the QR code in your authenticator app. The wizard generates it offline with the bundled [Nayuki QR Code generator 1.8.0](https://github.com/nayuki/QR-Code-generator/blob/v1.8.0/python/qrcodegen.py) (MIT). No extra packages are required. If the terminal is too narrow, enter the setup key manually (TOTP, SHA-1, six digits, 30 seconds). Keep the QR code and key private. The key is stored in `~/.config/vscodex-telegram-relay/totp.secret` (`0600`).
 2. Confirm the first code in the terminal. Each code works once. Wait for a **fresh code**, then send `/unlock 123456` with that code or just the six digits in the paired owner’s private chat with the bot. The bot reuses a single lock prompt. It tries to delete every sign-in code and removes the prompt after a successful sign-in when Telegram permits. Five failed attempts block sign-in for five minutes.
-3. Send `/lock` to lock immediately. The relay also locks on expiry or service restart. Locking pauses controls and notifications. Active tasks continue in VS Code. Pending updates may arrive after the next unlock.
+3. Send `/lock` to lock immediately. The relay also locks on expiry or service restart. Locking pauses controls and notifications. Active tasks continue in VS Code. Pending updates may arrive after the next unlock.A pending question may return as a new card. Enter any unfinished reply again.
 
 **Unlocking applies to every device signed in to the paired Telegram account.** Anyone with an active Telegram session can use the relay until it locks. Messages already in Telegram remain visible.
 
-To replace a key, repeat the commands above. To disable TOTP, even after losing your phone, use `/usr/bin/python3 -B configure.py --totp disable` as the middle command. This requires local WSL access only.
+To replace a key, repeat the commands above. To disable TOTP, even after losing your phone, replace `enable --hours 12` with `disable`. This requires local WSL access only.
 
 ## Privacy and retention
 

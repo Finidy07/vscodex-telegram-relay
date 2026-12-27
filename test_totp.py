@@ -4,7 +4,7 @@ import base64
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import bot
 import i18n
@@ -205,6 +205,64 @@ class Access(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.session.remaining())
         await self.client.handle(self.message("287082"))
         self.assertFalse(self.session.remaining())
+
+    async def test_pending_questions_after_relock(self):
+        from test_questions import FIELDS, request_input
+        self.clock.return_value = 1111111109
+        await self.client.handle(self.message("/unlock 081804"))
+        self.tg.send.return_value = 5
+        state = MagicMock()
+        (state / "bridge").glob.return_value = [Path("/mock/window.sock")]
+        self.enterContext(patch("questions.STATE", state))
+        raw = dict(request_input(), threadId="A")
+        rpc = self.enterContext(patch("questions.request", return_value={"pending": [raw]}))
+        self.enterContext(patch("questions.active_sessions", return_value={"A": ("sock", "turn")}))
+        turn = {"id": "turn", "startedAt": bot.now(), "items": [
+            {"type": "agentMessage", "questions": FIELDS}]}
+        self.editor.turns.return_value = {"data": [turn]}
+        inbox = self.client.inbox
+
+        async def refresh():
+            await inbox.poll()
+            await self.client.scan()
+
+        self.client.watch["A"] = bot.now() + 1
+        await refresh()
+        self.assertEqual(len(inbox.cards), 2)
+        old = set(inbox.cards)
+        for card in inbox.cards.values():
+            card.answers.append("draft")
+        await self.client.handle(self.message("/lock"))
+        self.assertFalse(inbox.cards)
+        self.clock.return_value = 1111111111
+        await self.client.handle(self.message("/unlock 050471"))
+        self.assertTrue(self.session.remaining())
+        self.tg.send.reset_mock()
+        await refresh()
+        await refresh()
+        self.assertEqual(self.tg.send.await_count, 2)
+        self.assertEqual(len(inbox.cards), 2)
+        self.assertTrue(old.isdisjoint(inbox.cards))
+        for key in old:
+            await self.client.handle(self.button(f"q:{key}:0:0"))
+        self.assertTrue(all(not card.answers for card in inbox.cards.values()))
+        card = next(card for card in inbox.cards.values() if card.rpc)
+        await self.client.handle(self.button(f"q:{card.key}:0:0"))
+        self.assertEqual(card.answers, [raw["questions"][0]["options"][0]["label"]])
+        self.assertTrue(all(call.args[1]["op"] == "questions" for call in rpc.await_args_list))
+
+        # Both questions close in VS Code while the session is expired.
+        from questions import structured_reply
+        rpc.return_value = {"pending": []}
+        reply = structured_reply("example", FIELDS, ["one", "two"])
+        turn["items"].append({"type": "userMessage", "content": [{"type": "text", "text": reply}]})
+        self.clock.return_value = 1234567890
+        await self.client.handle(self.message("/unlock 005924"))
+        self.assertTrue(self.session.remaining())
+        self.tg.send.reset_mock()
+        await refresh()
+        self.tg.send.assert_not_awaited()
+        self.assertFalse(inbox.cards)
 
     async def test_suspended_delivery_cancelled_and_workers_blocked(self):
         self.assertTrue(self.session.verify("287082", 59))

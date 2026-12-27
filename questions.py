@@ -78,6 +78,7 @@ class Card:
     topic: int = 0
     mid: int = 0
     expires: float = field(default_factory=lambda: time.time() + 3600)
+    event: str | None = None
 
     def format(self):
         step = len(self.answers)
@@ -160,6 +161,15 @@ class Inbox:
         self.bot = bot
         self.cards = {}
         self.typing = {}
+        self.reopen = set()
+        self.reopen_until = 0
+
+    def reset_session(self):
+        # Retain only delivery IDs. The next scan must still find a pending question.
+        self.reopen.update((c.tid, c.event) for c in self.cards.values() if c.event)
+        self.reopen_until = time.time() + 3600
+        self.cards.clear()
+        self.typing.clear()
 
     def forget(self, topic):
         self.typing.pop(topic, None)
@@ -167,18 +177,21 @@ class Inbox:
 
     async def show(self, card, reply=None):
         card.topic, card.mid = await self.bot.post(card.tid, *card.format(), reply=reply)
+        self.reopen.discard((card.tid, card.event))
         self.cards[card.key] = card
         return card.topic, card.mid, int(time.time()), False
 
-    async def history(self, tid, turn, questions, reply=None):
+    async def history(self, tid, turn, questions, event, reply=None):
         if not pending(turn, questions):
             return
         binding = (await active_sessions()).get(tid)
         if binding and binding[1] != turn["id"]:
             return
-        return await self.show(Card(tid, turn["id"], questions, binding), reply)
+        return await self.show(Card(tid, turn["id"], questions, binding, event=event), reply)
 
     async def poll(self):
+        if self.reopen and time.time() >= self.reopen_until:
+            self.reopen.clear()
         for key, card in list(self.cards.items()):
             if card.expires <= time.time():
                 self.cards.pop(key, None)
@@ -194,7 +207,8 @@ class Inbox:
                 tid, turn = raw["threadId"], raw["turnId"]
                 key = "rpc:" + raw["key"]
                 row = store.dialog(tid)
-                if (not row or row["muted"] or store.seen(tid, key) or not raw["questions"]
+                if (not row or row["muted"] or not raw["questions"]
+                        or (store.seen(tid, key) and (tid, key) not in self.reopen)
                         or any(q.get("isSecret") is not False for q in raw["questions"])):
                     continue
                 fields = []
@@ -203,7 +217,7 @@ class Inbox:
                     fields.append(dict(id=q["id"], title=q["question"], free=q["isOther"] or not choices,
                                        options=[o["label"] for o in choices],
                                        descriptions={o["label"]: o["description"] for o in choices}))
-                card = Card(tid, turn, fields, (path, turn), raw["key"], raw["isBlocking"])
+                card = Card(tid, turn, fields, (path, turn), raw["key"], raw["isBlocking"], event=key)
                 store.mark(tid, key, await self.show(card))
 
     async def edit(self, card):

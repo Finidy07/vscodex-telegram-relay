@@ -249,13 +249,14 @@ class Bot:
             follow = self.s.get("follow:" + tid)
             first = after_steer(turn, follow)
             for key, body, item in public_items(turn):
-                if self.s.seen(tid, key):
+                question = item.get("questions") if turn is turns[0][0] else None
+                if self.s.seen(tid, key) and not (question and (tid, key) in self.inbox.reopen):
                     continue
                 receipt = None
                 reply = follow if item is first else None
                 if (send or reply) and not row["muted"] and self.s.get("relay", True):
-                    if item.get("questions") and turn is turns[0][0]:
-                        receipt = await self.inbox.history(tid, turn, item["questions"], reply=reply)
+                    if question:
+                        receipt = await self.inbox.history(tid, turn, question, key, reply=reply)
                     else:
                         quiet = not reply and body.startswith(("**💬", "**💡", "**📋", "**✍️"))
                         buttons = None if quiet else CONTROLS
@@ -521,8 +522,7 @@ class Bot:
         self.drafts.clear()
         self.new_prompts.clear()
         self.pending_loads.clear()
-        self.inbox.cards.clear()
-        self.inbox.typing.clear()
+        self.inbox.reset_session()
 
     async def unlock(self, topic, msg, code):
         already_open = bool(self.session.remaining())
@@ -530,6 +530,9 @@ class Bot:
         if accepted:
             # Drop expired drafts and automatic queue retries before yielding to a worker.
             self.clear_pending()
+            # A conversation with an unanswered question may have left the recent page.
+            self.watch.update({tid: now() + 90 for tid, event in self.inbox.reopen
+                               if not event.startswith("rpc:")})
         # An old prompt may be outside Telegram's deletion window. Always try the code.
         prompt = self.s.get("lock_prompt") if accepted else None
         _, removed = await asyncio.gather(self.remove_auth_message(msg.get("message_id")),

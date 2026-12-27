@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import secrets
 import time
 
+from attachments import TEXT_PREFIX
 from codex_link import Rejected
 from formatting import literal
 from i18n import tr
@@ -20,11 +21,15 @@ def editable(item):
     parts = item.get("input")
     return (isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
             and parts[0].get("type") == "text" and isinstance(parts[0].get("text"), str)
+            and TEXT_PREFIX not in parts[0]["text"]
             and not parts[0].get("text_elements") and not parts[0].get("textElements"))
 
 
 def preview(item, limit):
     text = user_text({"type": "userMessage", "content": item.get("input")})
+    images = sum(isinstance(p, dict) and p.get("type") == "image" for p in item.get("input") or [])
+    if images:
+        text = f"🖼 × {images}  {text}".rstrip()
     summary = literal(shorten(text, limit)) if text else tr("Текст скрыт", "Text hidden")
     if not editable(item):
         summary += tr(" · Особый формат", " · Rich input")

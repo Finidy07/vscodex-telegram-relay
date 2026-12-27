@@ -4,6 +4,7 @@ from pathlib import Path
 import secrets
 import time
 
+import attachments
 from codex_link import Rejected, project_sources, project_window, request
 from formatting import literal
 from i18n import tr
@@ -66,6 +67,17 @@ class Picker:
     created_tid: str | None = None
     edit_model: bool = False
     current: str = ""
+    files: list = field(default_factory=list, repr=False)
+
+    @property
+    def has_input(self):
+        return bool(self.text.strip() or self.files)
+
+    def preview_name(self):
+        title = preview_title(self.text)
+        if not title and self.files:
+            title = preview_title(attachments.describe(self.files[0])) or tr("Вложение", "Attachment")
+        return title
 
     def selection(self):
         return f"**{literal(self.model['displayName'])}**   ·   {literal(level(self.effort))}"
@@ -128,7 +140,7 @@ class Picker:
                 text += "\n\n★ " + tr("По умолчанию в Codex", "Codex default")
             rows.append([button(tr("‹ Модель", "‹ Model"), "models"), button(cancel, "cancel")])
         else:
-            title = (tr("**Подтвердите запуск**", "**Confirm new chat**") if self.text
+            title = (tr("**Подтвердите запуск**", "**Confirm new chat**") if self.has_input
                      else tr("**Новый диалог**   ·   3 из 3", "**New chat**   ·   3 of 3"))
             text = title + "\n\n" + self.selection() + "\n" + tr("Только чтение", "Read-only")
             if self.edit_model:
@@ -136,17 +148,21 @@ class Picker:
                     "Изменения вступят в силу со следующего запроса, включая ожидающие в очереди. Текущий ответ продолжится.",
                     "Changes take effect on the next request, including queued messages. The current response will continue.")
                 rows.append([button(tr("Применить", "Apply"), "apply")])
-            elif self.projects is not None and not self.text:
+            elif self.projects is not None and not self.has_input:
                 text = tr("**Новые диалоги из «Все»**", "**New chats from All**") + "\n\n" + self.selection()
                 text += "\n\n" + tr("Перед запуском можно будет изменить выбор для одного диалога.",
                                     "You can change these defaults for an individual chat before starting it.")
                 rows.append([button(tr("Сохранить", "Save"), "save")])
-            elif self.text:
-                text += "\n\n> " + literal(shorten(safe(self.text), 320))
+            elif self.has_input:
+                if self.text:
+                    text += "\n\n> " + literal(shorten(safe(self.text), 320))
+                if self.files:
+                    text += "\n\n" + "\n".join("📎 " + literal(shorten(safe(attachments.describe(msg)), 80))
+                                                for msg in self.files)
                 rows.append([button(tr("Создать и запустить", "Create and start"), "run")])
             else:
-                text += "\n\n" + tr("Нажмите «Ответить» на это сообщение и напишите задачу.",
-                                  "Tap “Reply” on this message and describe your task.")
+                text += "\n\n" + tr("Нажмите «Ответить» на это сообщение и пришлите задачу, фото или файл.",
+                                  "Tap “Reply” on this message and send a task, photo or file.")
             rows.append([button(tr("Модель", "Model"), "models"), button(tr("Уровень", "Effort"), "levels")])
             rows.append([button(cancel, "cancel")])
         if self.edit_model:
@@ -157,22 +173,28 @@ class Picker:
         if self.projects is not None:
             if self.cwd:
                 text += "\n\n" + tr("Локально · ", "Local · ") + literal(safe(self.cwd))
-                if self.text and not self.saved and self.effort:
+                if self.has_input and not self.saved and self.effort:
                     text += tr("\nПосле запуска эта папка станет основной.", "\nStarting this chat saves this folder as the default.")
                 rows.insert(-1, [button(tr("Изменить проект", "Change project"), "projects")])
-            if self.saved and not self.text:
+            if self.saved and not self.has_input:
                 rows.insert(-1, [button(tr("Сбросить выбор", "Clear defaults"), "clear")])
             if self.notice:
                 text = self.notice + "\n\n" + text
         self.mid = await tg.panel(topic, text, rows, self.mid)
         self.actions = actions
 
-    async def launch(self):
+    async def launch(self, inputs=None):
+        if self.files and not inputs:
+            return expired()
         if await project_window(self.tid) != self.window:
             return tr("Окно проекта сменилось. ", "The project window changed. ") + expired()
+        packet = {"op": "new", "threadId": self.tid, "model": self.model["model"],
+                  "effort": self.effort, "text": self.text}
+        if inputs:
+            packet["attachments"] = inputs
+            packet["text"] = self.text.strip()
         try:
-            result = await request(self.window, {"op": "new", "threadId": self.tid,
-                                   "model": self.model["model"], "effort": self.effort, "text": self.text})
+            result = await request(self.window, packet)
         except (OSError, ValueError):
             return unconfirmed()
         if result.get("ok") and isinstance(result.get("threadId"), str) and result["threadId"]:
@@ -219,7 +241,7 @@ async def choose_project(form, cwd):
         else:
             form.notice = tr("Сохранённые параметры недоступны. Выберите модель и уровень.",
                              "The saved settings are unavailable. Choose a model and effort.")
-    elif form.text and (not form.saved or not form.saved.get("model")):
+    elif form.has_input and (not form.saved or not form.saved.get("model")):
         for model in form.models:
             if model.get("isDefault") and model.get("defaultEffort") in model["efforts"]:
                 form.model, form.effort = model, model["defaultEffort"]
@@ -232,34 +254,69 @@ async def render_preset(bot, topic, form):
     bot.presets[topic] = form
 
 
-async def begin_preset(bot, topic, text=""):
+async def begin_preset(bot, topic, text="", *, files=None):
     previous = bot.presets.get(topic)
-    if previous and previous.text and previous.expires > time.time():
+    if previous and previous.has_input and previous.expires > time.time():
         await bot.tg.send(topic, tr("Сначала подтвердите или отмените первый запуск. Новое сообщение не отправлено.",
                                     "Confirm or cancel the pending chat first. The new message was not sent."), quiet=True)
         return
     saved = bot.s.get("topic_preset")
-    form = Picker("", None, [], text=text, projects=await available_projects(bot), saved=saved)
+    form = Picker("", None, [], text=text, projects=await available_projects(bot), saved=saved,
+                  files=attachments.references(files))
     if saved and saved["cwd"] in form.projects:
         await choose_project(form, saved["cwd"])
     elif saved:
         form.notice = tr("Сохранённый проект недоступен. Откройте его в VS Code или выберите другой.",
                          "The saved project is unavailable. Open it in VS Code or choose another.")
-    elif text and len(form.projects) == 1:
+    elif form.has_input and len(form.projects) == 1:
         await choose_project(form, next(iter(form.projects)))
-    elif text:
+    elif form.has_input:
         form.notice = tr("Тема пока не связана с диалогом. Первое сообщение сохранено на 10 минут.",
                          "No chat is linked to this topic yet. Your first message is held for 10 minutes.")
     await render_preset(bot, topic, form)
 
 
-async def launch_in_topic(bot, topic, form):
+async def launch_confirmed(bot, topic, form):
+    inputs = None
+    if form.files:
+        # The confirmation has already been consumed. Never hold the topic
+        # lock during a file transfer, or retry a launch on a lost response.
+        if (form.text.lstrip().startswith("/") or form.expires <= time.time()
+                or (form.projects is not None and not bot.unlinked_topic(topic))):
+            return expired()
+        if await project_window(form.tid) != form.window:
+            return tr("Окно проекта сменилось. ", "The project window changed. ") + expired()
+        try:
+            if (await request(form.window, {"op": "list"})).get("canAttachments") is not True:
+                return tr("Для вложений выполните Developer: Reload Window в VS Code и отправьте файлы ещё раз.",
+                          "To use attachments, run Developer: Reload Window in VS Code and resend the files.")
+            inputs = await attachments.download(bot.tg, form.files)
+        except attachments.AttachmentError as exc:
+            return literal(safe(str(exc)))
+        except (OSError, ValueError, ApiError):
+            return tr("Не удалось подготовить вложения. Диалог не создан.",
+                      "Could not prepare the attachments. No chat was created.")
+        if form.expires <= time.time():
+            return expired()
+    if form.projects is not None:
+        return await launch_in_topic(bot, topic, form, inputs)
+    if form.files:
+        bound = bot.s.find(topic=topic)
+        if not bound or bound["tid"] != form.tid:
+            return expired()
+    status = await form.launch(inputs)
+    if form.files and form.created_tid and form.created_tid != form.tid:
+        bot.s.put("telegram_title:" + form.created_tid, form.preview_name())
+    return status
+
+
+async def launch_in_topic(bot, topic, form, inputs=None):
     # post() reads the binding under the same lock. Even an immediate reply goes to this topic.
     async with bot.topic_lock:
-        if (not bot.unlinked_topic(topic) or form.expires <= time.time() or not form.text
-                or not form.text.strip() or form.text.lstrip().startswith("/")):
+        if (not bot.unlinked_topic(topic) or form.expires <= time.time() or not form.has_input
+                or form.text.lstrip().startswith("/")):
             return expired()
-        status = await form.launch()
+        status = await form.launch(inputs)
         tid = form.created_tid
         if not tid:
             return status
@@ -272,7 +329,7 @@ async def launch_in_topic(bot, topic, form):
                                  (topic, tid))
         if bound.rowcount != 1:
             return unconfirmed()
-        fallback = preview_title(form.text)
+        fallback = form.preview_name()
         if fallback:
             bot.s.put("telegram_title:" + tid, fallback)
             # A concurrent scan may already have saved a real editor title.
@@ -304,7 +361,7 @@ async def preset_tap(bot, topic, data, mid):
     if op in ("cancel", "run", "save", "clear"):
         bot.presets.pop(topic, None)
         if op == "run":
-            status = await launch_in_topic(bot, topic, form)
+            status = await launch_confirmed(bot, topic, form)
         elif op == "save":
             bot.s.put("topic_preset", {"cwd": form.cwd, "model": form.model["model"], "effort": form.effort})
             status = tr("✓ Настройки новых диалогов сохранены.", "✓ New chat defaults saved.")
@@ -399,7 +456,8 @@ async def tap(bot, row, data, mid):
         if form.edit_model:
             status = await apply_model(form) if op == "apply" else tr("Смена модели отменена.", "Model change canceled.")
         else:
-            status = await form.launch() if op == "run" else tr("Создание диалога отменено.", "New chat canceled.")
+            status = (await launch_confirmed(bot, topic, form) if op == "run"
+                      else tr("Создание диалога отменено.", "New chat canceled."))
         await bot.tg.panel(topic, status, CONTROLS, mid)
         return
     if op == "page":
@@ -411,16 +469,16 @@ async def tap(bot, row, data, mid):
     await show(bot, topic, form)
 
 
-async def reply(bot, row, msg):
+async def reply(bot, row, msg, *, files=None):
     topic = row["topic"]
     form = bot.new_prompts.get(topic)
     ref = msg.get("reply_to_message") or {}
     if form and form.edit_model:
         return False
     if (form and form.tid == row["tid"] and form.expires > time.time() and form.effort
-            and not form.text and not ref):
-        await bot.tg.send(topic, tr("Ответьте на приглашение «Новый диалог» через «Ответить» или отмените создание диалога. Текст не отправлен.",
-                                    "Reply directly to the new chat prompt or cancel it first. Your text was not sent."), quiet=True)
+            and not form.has_input and not ref):
+        await bot.tg.send(topic, tr("Ответьте на приглашение «Новый диалог» через «Ответить» или отмените создание диалога. Сообщение не отправлено.",
+                                    "Reply directly to the new chat prompt or cancel it first. Your message was not sent."), quiet=True)
         return True
     if (not form or ref.get("message_id") != form.mid or ref.get("message_thread_id") != topic
             or ref.get("from", {}).get("id") != bot.tg.bot_id or form.tid != row["tid"]):
@@ -431,11 +489,15 @@ async def reply(bot, row, msg):
     elif not form.effort:
         await bot.tg.send(topic, tr("Сначала выберите модель и уровень рассуждения.",
                                     "Choose a model and reasoning effort first."), quiet=True)
-    elif not msg["text"].strip() or len(msg["text"]) > 4096:
+    elif files and msg["text"].lstrip().startswith("/"):
+        await bot.tg.send(topic, tr("Пришлите вложение без команды в подписи.",
+                                    "Send the attachment without a command in the caption."), quiet=True)
+    elif (not files and not msg["text"].strip()) or len(msg["text"]) > 4096:
         await bot.tg.send(topic, tr("Пришлите от 1 до 4096 символов.",
                                     "Send between 1 and 4,096 characters."), quiet=True)
     else:
         form.text = msg["text"]
+        form.files = attachments.references(files)
         # The confirmation should be visible below the user's reply.
         form.mid = None
         await show(bot, topic, form)

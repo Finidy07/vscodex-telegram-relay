@@ -15,6 +15,18 @@ class Rejected(Exception):
     pass
 
 
+def message_input(text, attachments=None):
+    parts = [dict(type="text", text=text, text_elements=[])] if text else []
+    return parts + (attachments or [])
+
+
+async def supports_attachments(binding):
+    try:
+        return (await request(binding[0], {"op": "list"})).get("canAttachments") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def executable():
     profile = os.environ.get("CODEX_HOME")
     if profile and Path(profile).resolve() != (Path.home() / ".codex").resolve():
@@ -109,8 +121,9 @@ class Observer:
         # A partial page cannot prove that a submission has left the queue.
         result, cursors = [], set()
         cursor = None
-        for _ in range(10):
-            page = await self._call("thread/queue/list", threadId=thread, limit=100, cursor=cursor)
+        # Five full image submissions fit below the 64 MiB stdio frame limit.
+        for _ in range(200):
+            page = await self._call("thread/queue/list", threadId=thread, limit=5, cursor=cursor)
             if not isinstance(page, dict) or not isinstance(page.get("data"), list):
                 raise ValueError("Invalid queue page")
             for item in page["data"]:
@@ -139,12 +152,12 @@ class Observer:
     async def reorder_queued(self, thread, order):
         return await self._call("thread/queue/reorder", threadId=thread, queuedSubmissionIds=order) == {}
 
-    async def enqueue(self, thread, text):
+    async def enqueue(self, thread, text, *, attachments=None):
         # The submission goes via stdio, never the process list or shell.
         # A client ID survives queue delivery and is distinct from the submission ID.
         client_id = "relay-" + str(uuid.uuid4())
         result = await self._call("thread/queue/add", threadId=thread,
-                                  input=[dict(type="text", text=text, text_elements=[])],
+                                  input=message_input(text, attachments),
                                   clientUserMessageId=client_id)
         return result["queuedSubmission"]["id"]
 
@@ -205,7 +218,7 @@ async def active_compactions(since_ms):
     return events
 
 
-async def live_action(binding, op, thread, text=None):
+async def live_action(binding, op, thread, text=None, *, attachments=None):
     if op not in ("steer", "stop"):
         raise ValueError()
     if not binding or (await active_sessions()).get(thread) != binding:
@@ -214,6 +227,8 @@ async def live_action(binding, op, thread, text=None):
     msg = {"op": op, "threadId": thread, "turnId": turn}
     if op == "steer":
         msg["text"] = text
+        if attachments:
+            msg["attachments"] = attachments
     try:
         result = await request(path, msg)
         return "ok" if result.get("ok") is True else result.get("error", "rejected")

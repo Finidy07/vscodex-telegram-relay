@@ -15,6 +15,10 @@ class ConnectFailed(OSError):
     """No Telegram request has been written to this connection."""
 
 
+class FileTooLarge(ValueError):
+    """The requested file exceeds the remaining attachment budget."""
+
+
 class ApiError(Exception):
     def __init__(self, response):
         self.code = response.get("error_code")
@@ -82,20 +86,34 @@ class BotAPI:
         self.lock = asyncio.Lock()
         self.next_send = 0
 
+    @staticmethod
+    def _connect(conn, timeout):
+        # A failed handshake is safe to retry. Once connected, never replay the request.
+        try:
+            conn.connect()
+        except ssl.SSLCertVerificationError:
+            raise
+        except OSError as exc:
+            raise ConnectFailed(type(exc).__name__) from exc
+        conn.sock.settimeout(timeout)
+
     def _post(self, method, data):
         conn = http.client.HTTPSConnection("api.telegram.org", timeout=4)
         try:
-            # Only retry automatically before sending any bytes of the HTTP request.
-            try:
-                conn.connect()
-            except ssl.SSLCertVerificationError:
-                raise
-            except OSError as exc:
-                raise ConnectFailed(type(exc).__name__) from exc
-            conn.sock.settimeout(15 + data.get("timeout", 0) if method == "getUpdates" else 15)
+            self._connect(conn, 15 + data.get("timeout", 0) if method == "getUpdates" else 15)
             conn.request("POST", "/bot" + self.token + "/" + method, json.dumps(data).encode(),
                          {"Content-Type": "application/json"})
-            result = json.loads(conn.getresponse().read())
+            response = conn.getresponse()
+            if method == "getFile":
+                # Metadata is tiny. Never follow redirects or read an unbounded error page.
+                if response.status != 200:
+                    raise OSError("File lookup failed")
+                body = response.read(65537)
+                if len(body) > 65536:
+                    raise ValueError("Invalid file metadata")
+                result = json.loads(body)
+            else:
+                result = json.loads(response.read())
         finally:
             conn.close()
         if not result.get("ok"):
@@ -112,13 +130,22 @@ class BotAPI:
             if not isinstance(self, Telegram):
                 raise ValueError("no private owner configured")
             params["scope"] = {"type": "chat", "chat_id": self.owner}
+        elif method == "getFile":
+            if not isinstance(self, Telegram) or set(params) != {"file_id"}:
+                raise ValueError("Private file request required")
+            if not isinstance(params["file_id"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,1024}", params["file_id"]):
+                raise ValueError("Invalid file ID")
         elif method not in {"getMe", "getWebhookInfo", "getUpdates", "answerCallbackQuery"}:
             raise ValueError("unsupported operation")
         if method == "getUpdates":
             params["allowed_updates"] = ["message", "callback_query"]
+        return await self._transfer(method, self._post, method, params)
+
+    @staticmethod
+    async def _transfer(method, operation, *args):
         for attempt in range(3):
             try:
-                return await asyncio.to_thread(self._post, method, params)
+                return await asyncio.to_thread(operation, *args)
             except ConnectFailed as exc:
                 logging.warning("Telegram %s connection failed (%s), attempt %d/3",
                                 method, type(exc.__cause__).__name__, attempt + 1)
@@ -154,6 +181,54 @@ class Telegram(BotAPI):
             raise ValueError("private owner required")
         super().__init__(token)
         self.owner = owner
+
+    def _file_bytes(self, path, limit):
+        # Only accept a relative path returned by getFile. No redirects, URI escapes or dot segments.
+        if (not isinstance(path, str) or len(path) > 512 or
+                not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", path)):
+            raise ValueError("Invalid file path")
+        conn = http.client.HTTPSConnection("api.telegram.org", timeout=4)
+        try:
+            self._connect(conn, 15)
+            conn.request("GET", "/file/bot" + self.token + "/" + path)
+            response = conn.getresponse()
+            if response.status != 200 or response.getheader("Content-Encoding", "identity") != "identity":
+                raise OSError("File download failed")
+            media_type = response.getheader("Content-Type", "application/octet-stream").partition(";")[0].strip()
+            if not re.fullmatch(r"(?:application|binary)/octet-stream|text/(?:plain|x-markdown|markdown)|"
+                                r"image/(?:jpg|jpeg|png|x-png|webp)", media_type, re.I):
+                raise ValueError("Unexpected file type")
+            length = response.getheader("Content-Length")
+            if length is not None:
+                if not re.fullmatch(r"[0-9]{1,20}", length):
+                    raise ValueError("Invalid file length")
+                if int(length) > limit:
+                    raise FileTooLarge()
+            data = response.read(limit + 1)
+            if len(data) > limit:
+                raise FileTooLarge()
+            if not data or (length is not None and len(data) != int(length)):
+                raise ValueError("Incomplete file")
+            return data
+        finally:
+            conn.close()
+
+    async def download_file(self, file_id, limit):
+        if type(limit) is not int or limit <= 0:
+            raise FileTooLarge()
+        info = await self.call("getFile", file_id=file_id)
+        if not isinstance(info, dict):
+            raise ValueError("Invalid file metadata")
+        size = info.get("file_size")
+        if size is not None:
+            if type(size) is not int or size <= 0:
+                raise ValueError("Invalid file size")
+            if size > limit:
+                raise FileTooLarge()
+        data = await self._transfer("download", self._file_bytes, info.get("file_path"), size or limit)
+        if size is not None and len(data) != size:
+            raise ValueError("Incomplete file")
+        return data
 
     async def sync_commands(self, commands):
         current = await self.call("getMyCommands")

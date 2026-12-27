@@ -118,13 +118,27 @@ Select a message number in the list. **Up** and **Down** move it one position. T
 
 For plain text, tap **Edit** and use Telegram’s **Reply** on the bot’s prompt to send the replacement. A separate message can become a new task. Check the preview and tap **Apply**. Editing does not pause the queue. If the list changes, tap **Refresh** and select the message again.
 
+### Attachments from Telegram
+
+Send a photo or file in a chat topic. You can put the task in its caption. To start a chat, send the attachment from **All** and tap **Create and start**. With `/new`, use **Reply** on the bot's prompt to send the file. Send commands and sign-in codes separately.
+
+- Photos and JPG, PNG and WebP files arrive in the editor as images. For screenshots with small text, send the original PNG as a file.
+- For nonempty UTF-8 `.md` and `.txt` files, the relay includes the filename and contents in a separate text block. Put instructions in the caption. Telegram previews and history show only the text file's name.
+- One album becomes one task. Each message or album allows up to 10 files, totaling up to 6 MiB of images and 128 KiB of text files. If any file fails to download or pass validation, the relay rejects the entire message.
+
+**Confirm sending** also applies to attachments. When confirmation is required, downloads start only after you confirm. You can move or remove the whole message in the queue. To change the caption, cancel and resend the message.
+
+The relay processes files in memory. The contents become part of the chat history in WSL and are sent to the model. Responses may quote the files. Send only material you are comfortable sharing for processing.
+
+After upgrading, wait for active tasks to finish and run `Developer: Reload Window` once in VS Code to enable attachments for new chats and live corrections.
+
 ### Start a chat from All
 
 1. Open a chat in a local VS Code folder. If only one folder is available, the relay suggests it and the defaults from the editor’s model catalog. The first confirmed launch saves the folder. If that folder is unavailable or open in multiple windows, the relay asks you to choose a project.
 2. To change the default folder or save a model and reasoning effort, open **Settings** → **New chats** in Telegram. Choose the settings and tap **Save**. Use **Clear defaults** to remove the preset.
 3. Send your first message from **All**. When Telegram creates a new private topic, the bot keeps the text as a draft for up to ten minutes. Review the settings or change them for this chat only. Even with saved defaults, you must tap **Create and start**.
 
-The relay sends your first message once and uses the same topic for replies. Until VS Code supplies a title, the bot uses a short excerpt from the first line of your message. If it detects sensitive text, it keeps a generic title. The topic follows the editor title when it becomes available. In a linked topic, `/new` starts a separate chat in the same project.
+The relay sends your first message once and uses the same topic for replies. Until VS Code supplies a title, the bot uses a short excerpt from the first line of your message or the filename. It keeps a generic title if neither is safe to display. The topic follows the editor title when it becomes available. In a linked topic, `/new` starts a separate chat in the same project.
 
 ### Change the model in an existing chat
 

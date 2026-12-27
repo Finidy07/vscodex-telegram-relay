@@ -8,6 +8,7 @@ import time
 
 from i18n import tr
 from formatting import literal
+from attachments import TEXT_PREFIX, text_filename
 
 
 PAGE_SIZE = 10
@@ -27,6 +28,8 @@ def safe(text):
 def name(row, *, fallback=""):
     title = row.get("name")
     title = title.strip() if isinstance(title, str) else ""
+    if TEXT_PREFIX in title or "data:image/" in title:
+        title = ""
     title = title or fallback or tr("Диалог ", "Chat ") + row["id"][-6:]
     directory = Path(row.get("cwd") or "").name
     return safe(" · ".join(filter(None, (directory, " ".join(title.split())))))[:82]
@@ -34,6 +37,33 @@ def name(row, *, fallback=""):
 
 def fingerprint(text):
     return hashlib.sha256(text.strip().encode()).hexdigest()
+
+
+def input_digest(parts):
+    """Match a multipart submission without retaining files or transport metadata."""
+    digest = hashlib.sha256()
+    for part in parts:
+        if not isinstance(part, dict):
+            return None
+        if part.get("type") == "image" and part.get("detail") is None:
+            data = part.get("url")
+            digest.update(b"i")
+        elif part.get("type") == "text" and not (part.get("text_elements") or part.get("textElements")):
+            data = part.get("text")
+            digest.update(b"t")
+        else:
+            return None
+        if not isinstance(data, str):
+            return None
+        digest.update(hashlib.sha256(data.encode()).digest())
+    return digest.hexdigest()
+
+
+def matches_follow(parts, follow):
+    if "input_hash" in follow:
+        return input_digest(parts) == follow["input_hash"]
+    return any(isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
+               and fingerprint(p["text"]) == follow["hash"] for p in parts)
 
 
 def after_steer(turn, follow):
@@ -51,7 +81,7 @@ def after_steer(turn, follow):
         elif kind != "userMessage":
             continue
         parts = item.get("content") or item.get("input") or []
-        if any(p.get("type") == "text" and fingerprint(p["text"]) == follow["hash"] for p in parts):
+        if matches_follow(parts, follow):
             return match
     return None
 
@@ -71,7 +101,8 @@ def preview_title(text):
     if not isinstance(text, str):
         return ""
     text = text.replace("\x00", "").strip()
-    if (not text or text.startswith(("/", "# Context from my IDE", "<", "```"))
+    if (not text or TEXT_PREFIX in text or "data:image/" in text
+            or text.startswith(("/", "# Context from my IDE", "<", "```"))
             or _INTERNAL.search(text) or _PRIVATE_INPUT.search(text)
             or _SECRET.search(text) or re.search(r"\b[0-9]{6}\b", text)):
         return ""
@@ -99,7 +130,10 @@ def user_text(item):
             if not marker:
                 continue
             text = text[marker.end():].strip()
-        if text and not _INTERNAL.search(text):
+        if TEXT_PREFIX in text:
+            if filename := text_filename(text):
+                plain.append("📎 " + filename)
+        elif text and not _INTERNAL.search(text):
             plain.append(text)
     text = "\n".join(plain)
     if _PRIVATE_INPUT.search(text):
@@ -113,9 +147,7 @@ def from_relay(item, turn, follow):
         return True
     # Older bridges sent live corrections without client IDs.
     if not client and follow and follow.get("turn") == turn["id"]:
-        return any(isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
-                   and fingerprint(p["text"]) == follow["hash"]
-                   for p in (item.get("content") or item.get("input") or []))
+        return matches_follow(item.get("content") or item.get("input") or [], follow)
     return False
 
 

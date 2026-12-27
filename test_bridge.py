@@ -1,4 +1,5 @@
 """Tests use a temporary home and a local echo process. No real Codex account."""
+import io
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,8 @@ START = {"thread": {"id": "fresh", "cwd": CWD}, "cwd": CWD, "approvalPolicy": "o
          "model": "sample", "reasoningEffort": "high",
          "sandbox": {"type": "readOnly", "networkAccess": False}}
 TURN = {"turn": {"id": "t2", "status": "inProgress"}}
+IMAGE = {"type": "image", "url": "data:image/png;base64,YQ=="}
+DOCUMENT = {"type": "text", "text": "файл\nсодержимое", "text_elements": []}
 
 
 def event(kind="started", thread="thread1", turn="turn1"):
@@ -59,7 +62,7 @@ class ProtocolTests(unittest.TestCase):
                             "turns": [{"id": "turn3", "status": "inProgress"}]}}}))
         self.assertEqual(self.b.request({"op": "list"}),
                          {"active": {"thread1": "turn2", "thread2": "turn3"}, "known": [],
-                          "canSetModel": True, "canResumeQueue": True})
+                          "canSetModel": True, "canResumeQueue": True, "canAttachments": True})
         for msg in (STEER, STOP, {**STOP, "threadId": "thread2", "turnId": "turn2"}):
             self.assertEqual(self.b.request(msg), {"ok": False, "error": "stale"})
         self.b.observe(json.dumps(event("completed", turn="turn2")))
@@ -218,6 +221,66 @@ class ProtocolTests(unittest.TestCase):
             result, calls = self.dialog(NEW, *replies)
             self.assertEqual(result["error"], "timeout")
             self.assertEqual(len(calls), len(replies))
+
+    def test_attachment_inputs_and_caption_order(self):
+        parts = [IMAGE, DOCUMENT]
+        for caption in ("", "Подпись"):
+            expected = (MODULE["text_input"](caption) if caption else []) + parts
+            result, calls = self.dialog({**NEW, "text": caption, "attachments": parts}, PAGE, START, TURN)
+            self.assertTrue(result["ok"])
+            self.assertEqual(calls[-1]["params"]["input"], expected)
+            with patch.object(self.b, "_rpc", return_value={"turnId": "turn1"}) as rpc:
+                self.assertEqual(self.b.request({**STEER, "text": caption, "attachments": parts}), {"ok": True})
+                method, params, _, pair = rpc.call_args.args
+                self.assertEqual((method, pair), ("turn/steer", ("thread1", "turn1")))
+                self.assertEqual(params["input"], expected)
+        self.assertEqual(self.b.request({**STEER, "turnId": "other", "attachments": parts})["error"], "stale")
+
+    def test_invalid_attachments_never_reach_server(self):
+        invalid = [None, [], {}, "text", [None], [IMAGE] * 11, [{"type": "localImage", "path": "/tmp/x"}],
+                   [{**IMAGE, "path": "x"}], [{**IMAGE, "url": 1}], [{**DOCUMENT, "text": ""}],
+                   [{**DOCUMENT, "text": "\ud800"}], [{**DOCUMENT, "text_elements": [{}]}],
+                   [{**DOCUMENT, "extra": 1}], [{"type": "text", "text": "x"}]]
+        for url in ("file:///x", "https://example.org/a.png", "data:image/svg+xml;base64,YQ==",
+                    "data:image/png;base64,", "data:image/png;base64,bad!", "data:image/jpeg;base64,YQ=",
+                    "data:image/webp;base64,AB==", "data:image/webp;base64,🖼"):
+            invalid.append([{**IMAGE, "url": url}])
+        rejected = {"ok": False, "error": "rejected"}
+        with patch.object(self.b, "_rpc") as rpc:
+            for req in (NEW, STEER):
+                for parts in invalid:
+                    self.assertEqual(self.b.request({**req, "attachments": parts}), rejected)
+                for caption in (None, " ", "x" * 4097):
+                    self.assertEqual(self.b.request({**req, "text": caption, "attachments": [IMAGE]}), rejected)
+                self.assertEqual(self.b.request({**req, "text": ""}), rejected)
+            for req in (STOP, MODELS, {"op": "list"}, {**NEW, "op": "set_model"}):
+                self.assertEqual(self.b.request({**req, "attachments": [IMAGE]}), rejected)
+            rpc.assert_not_called()
+
+    def test_aggregate_attachment_limits(self):
+        valid = MODULE["valid_attachments"]
+        large = [{**IMAGE, "url": "data:image/" + kind + ";base64," + "A" * (4 * 1024 * 1024)}
+                 for kind in ("jpeg", "webp")]
+        texts = [{**DOCUMENT, "text": "я" * (MODULE["MAX_TEXT_BYTES"] // 4)}] * 2
+        self.assertTrue(valid(large + texts))
+        self.assertTrue(valid([IMAGE] * 10))
+        self.assertFalse(valid(large + [IMAGE]))
+        self.assertFalse(valid(texts + [DOCUMENT]))
+
+    def test_large_queue_reply_is_private_even_if_late(self):
+        self.b.sequence = 1
+        rid = self.b.prefix + "1"
+        replies = self.b.pending[rid] = MODULE["queue"].Queue()
+        image = {"type": "image", "url": "data:image/png;base64," + "A" * 1_200_000}
+        head = {"data": [{"id": "head", "input": [image]}]}
+        reply = json.dumps({"result": head, "id": rid}).encode() + b"\n"
+        editor = b'{"id":"editor","result":{}}\n'
+        output = io.BytesIO()
+        with patch.dict(Bridge.request.__globals__, send_all=lambda fd, data: output.write(data)):
+            self.b.forward_output(io.BytesIO(reply + reply + editor))
+        self.assertEqual(output.getvalue(), editor)
+        self.assertEqual(replies.get_nowait(), head)
+        self.assertTrue(replies.empty())
 
     def test_ack_and_timeout(self):
         self.b.stdin = sys.stdout
@@ -635,6 +698,7 @@ class QuestionTests(unittest.TestCase):
 FAKE = '''#!/usr/bin/python3 -I
 import json,sys
 print(json.dumps(sys.argv[1:]),flush=True)
+ids = iter(["new-dialog", "next-dialog"])
 for line in sys.stdin.buffer:
     obj = json.loads(line)
     if obj.get("method") == "turn/steer":
@@ -647,14 +711,16 @@ for line in sys.stdin.buffer:
         assert p["sandbox"] == "read-only" and p["approvalPolicy"] == "on-request"
         assert p["model"] == "sample" and p["config"] == {"model_reasoning_effort": "high"}
         assert p["allowProviderModelFallback"] is False
-        result = {"thread": {"id": "new-dialog", "cwd": p["cwd"]}, "cwd": p["cwd"],
+        tid = next(ids)
+        result = {"thread": {"id": tid, "cwd": p["cwd"]}, "cwd": p["cwd"],
                   "model": "sample", "reasoningEffort": "high",
                   "sandbox": {"type": "readOnly", "networkAccess": False}, "approvalPolicy": "on-request"}
         print(json.dumps({"id": obj["id"], "result": result}), flush=True)
     elif obj.get("method") == "turn/start":
-        assert obj["params"]["threadId"] == "new-dialog"
+        assert obj["params"]["threadId"] == tid
         assert obj["params"]["model"] == "sample" and obj["params"]["effort"] == "high"
-        print(json.dumps({"id": obj["id"], "result": {"turn":{"id":"new-turn","status":"inProgress"}}}), flush=True)
+        turn = {"id":"new-turn","status":"inProgress", "items": obj["params"]["input"]}
+        print(json.dumps({"id": obj["id"], "result": {"turn":turn}}), flush=True)
     elif obj.get("method") == "turn/interrupt":
         print(json.dumps({"id":obj["id"],"result":{}}),flush=True)
     else:
@@ -722,8 +788,11 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(p.stat().st_mode & 0o777, mask)
             echo(json.dumps(event()).encode() + b"\n")
             self.assertEqual(rpc({"op": "list"}), {"active": {"thread1": "turn1"}, "known": [],
-                                                    "canSetModel": True, "canResumeQueue": True})
+                                                    "canSetModel": True, "canResumeQueue": True,
+                                                    "canAttachments": True})
             self.assertEqual(rpc(STEER), {"ok": True})
+            large = {"type": "image", "url": "data:image/png;base64," + "A" * 1_200_000}
+            self.assertEqual(rpc({**STEER, "text": "", "attachments": [large]}), {"ok": True})
             self.assertEqual(rpc(STOP), {"ok": True})
             echo(b'{"id":"extension-request:42","result":{}}\r\n')
             echo(b'{"data":"' + b"x"*1_200_000 + b'"}\n')
@@ -733,10 +802,14 @@ class AdapterTests(unittest.TestCase):
             echo(json.dumps({"method": "thread/started", "params": {"thread": {
                 "id": "thread1", "cwd": CWD}}}).encode() + b"\n")
             self.assertEqual(rpc({"op": "list"}), {"active": {}, "known": ["thread1"],
-                                                    "canSetModel": True, "canResumeQueue": True})
+                                                    "canSetModel": True, "canResumeQueue": True,
+                                                    "canAttachments": True})
             self.assertEqual(rpc(MODELS), {"ok": True, "models": [CATALOG]})
+            for extra in ({}, {"attachments": [IMAGE]}):
+                self.assertEqual(rpc({**NEW, "model": "x" * 65536, **extra})["error"], "rejected")
             self.assertEqual(rpc({**NEW, "effort": "low"}), {"ok": False, "error": "unavailable"})
             self.assertEqual(rpc(NEW), {"ok": True, "threadId": "new-dialog"})
+            self.assertEqual(rpc({**NEW, "attachments": [large]}), {"ok": True, "threadId": "next-dialog"})
             echo(b'{"id":"still-pass-through","result":{}}\n')
         finally:
             proc.stdin.close()

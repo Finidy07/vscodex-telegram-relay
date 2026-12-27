@@ -1,5 +1,6 @@
 """Opt-in integration test using two bundled app servers and disposable local state."""
 import asyncio
+import base64
 import json
 import os
 from pathlib import Path
@@ -179,6 +180,124 @@ requires_openai_auth = false
         for n, event in enumerate(live, start=1):
             text = "".join(p["delta"] for p in deltas if p["turnId"] == event["turnId"])
             self.assertEqual(text, f"before_{n} after_{n}.")
+
+    async def mock_files(self):
+        from attachments import download
+
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        tg = AsyncMock()
+        tg.download_file.side_effect = [base64.b64decode(png), b"# attachment_mock"]
+        parts = await download(tg, [{"document": {"file_id": "png", "file_name": "tiny.png"}},
+                                    {"document": {"file_id": "md", "file_name": "notes.md"}}])
+        self.assertEqual(parts[0], {"type": "image", "url": "data:image/png;base64," + png})
+        self.assertIn("notes.md", parts[1]["text"])
+        self.assertIn("# attachment_mock", parts[1]["text"])
+        return parts
+
+    def check_file_delivery(self, body, content, expected):
+        # The server may add a model-specific image detail level or a null default.
+        self.assertEqual([{k: v for k, v in p.items() if k != "detail"} for p in content], expected)
+        messages = [i["content"] for i in json.loads(body)["input"] if i.get("role") == "user"]
+        self.assertEqual([(p["type"], p.get("image_url", p.get("text"))) for p in messages[-1]],
+                         [("input_image", p["url"]) if p["type"] == "image" else ("input_text", p["text"])
+                          for p in expected])
+
+    async def test_attachments_on_queue_and_steer(self):
+        self.streaming = True
+        tid = self.thread
+        extras = await self.mock_files()
+        await self.owner._call("turn/start", threadId=tid, input=[{"type": "text", "text": "first_mock"}])
+        first = (await self.wait_for_editor(tid, "item/agentMessage/delta", 1))[0]
+        submitted = await self.observer.enqueue(tid, "queue_caption", attachments=extras)
+        queued, = await self.owner.queued(tid)
+        self.assertEqual(queued["id"], submitted)
+        result = await request(self.sock, dict(op="steer", threadId=tid, turnId=first["turnId"],
+                                               text="steer_caption", attachments=extras))
+        self.assertEqual(result, {"ok": True})
+        self.release.set()
+        await self.wait_for_editor(tid, "turn/completed", 2)
+        live = await self.check_editor_messages(tid, ["first_mock", "steer_caption", "queue_caption"])
+        self.assertEqual(live[1]["turnId"], first["turnId"])
+        self.assertNotEqual(live[2]["turnId"], first["turnId"])
+        self.assertEqual(live[2]["item"]["content"], queued["input"])
+        for body, event, caption in zip(self.requests[-2:], live[1:], ("steer_caption", "queue_caption"), strict=True):
+            expected = [dict(type="text", text=caption, text_elements=[]), *extras]
+            self.check_file_delivery(body, event["item"]["content"], expected)
+
+    async def test_new_dialog_with_image_only(self):
+        image, _ = await self.mock_files()
+        catalog = await request(self.sock, {"op": "models", "threadId": self.thread})
+        default = next(m for m in catalog["models"] if m["isDefault"])
+        new = await request(self.sock, dict(op="new", threadId=self.thread, text="", attachments=[image],
+                                            model=default["model"], effort=default["defaultEffort"]))
+        self.assertIs(new.get("ok"), True, new)
+        tid = new["threadId"]
+        self.release.set()
+        await self.wait_for_editor(tid, "turn/completed", 1)
+        live, = [p["item"] for p in self.owner.events(tid, "item/completed") if p["item"]["type"] == "userMessage"]
+        self.check_file_delivery(self.requests[0], live["content"], [image])
+        async with asyncio.timeout(5):
+            while not (saved := [i for t in (await self.observer.turns(tid))["data"] for i in t["items"]
+                                 if i["type"] == "userMessage"]):
+                await asyncio.sleep(.05)
+        self.assertEqual([i["content"] for i in saved], [live["content"]])
+
+    async def test_telegram_album_starts_chat_then_text_file_steers_it(self):
+        import bot
+        import i18n
+        from storage import Store
+        from test_attachments import PNG
+
+        self.addCleanup(bot.Bot.select_language, i18n.language())
+        self.enterContext(patch("codex_link.STATE", self.sock.parent.parent))
+        # A project needs a saved conversation to appear in the picker.
+        self.release.set()
+        await self.owner._call("turn/start", threadId=self.thread, input=[dict(type="text", text="seed")])
+        await self.wait_for_editor(self.thread, "turn/completed", 1)
+        self.release.clear()
+        self.requests.clear()
+        self.streaming = True
+        tg = AsyncMock(owner=42, bot_id=2, username="ExampleBot")
+        tg.send.return_value, tg.panel.return_value = 102, 101
+        tg.download_file.side_effect = [PNG, b"# sample content", b"text only"]
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        client = bot.Bot(tg, self.observer, store)
+        client.home = 7
+        msg = {"message_thread_id": 88, "from": {"id": 42}, "chat": {"type": "private", "id": 42},
+               "date": bot.now()}
+        for i, filename in enumerate(("shot.png", "read.md")):
+            doc = dict(file_name=filename, file_id=f"id{i}")
+            await client.handle({"message": dict(msg, message_id=90 + i, document=doc,
+                                                  caption="" if i else "check", media_group_id="1")})
+        await client.uploads.flush(before=(88, None))
+        tg.download_file.assert_not_awaited()
+
+        async def tap(key, mid):
+            panel = {**msg, "message_id": mid, "from": {"id": 2}}
+            await client.handle({"callback_query": {"id": "q", "from": {"id": 42}, "data": key, "message": panel}})
+
+        run, = [key for row in tg.panel.await_args.args[2] for _, key in row if ":run:" in key]
+        await tap(run, 101)
+        tid = store.find(topic=88)["tid"]
+        self.assertNotEqual(tid, self.thread)
+        await self.wait_for_editor(tid, "item/agentMessage/delta", 1)
+        doc = dict(file_name="extra.txt", file_id="id2")
+        await client.handle({"message": dict(msg, message_id=92, document=doc)})
+        queued, = await self.owner.queued(tid)
+        self.assertIn("extra.txt", queued["input"][0]["text"])
+        promote, = [key for row in tg.send.await_args.args[2] for _, key in row if key.startswith("promote:")]
+        await tap(promote, 102)
+        self.assertEqual(await self.owner.queued(tid), [])
+        self.release.set()
+        await self.wait_for_editor(tid, "turn/completed", 1)
+        messages = [i["content"] for i in json.loads(self.requests[0])["input"] if i.get("role") == "user"]
+        self.assertEqual([p["type"] for p in messages[-1]], ["input_text", "input_image", "input_text"])
+        self.assertIn(b"# sample content", self.requests[0])
+        self.assertIn(b"text only", self.requests[-1])
+        self.assertEqual(tg.download_file.await_count, 3)
+        for value in ("# sample content", "text only", "data:image/"):
+            self.assertNotIn(value, "".join(store.db.iterdump()))
 
     async def test_stopped_queue_can_be_edited_and_explicitly_resumed(self):
         import bot

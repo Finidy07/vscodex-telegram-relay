@@ -16,12 +16,14 @@ import sys
 import time
 
 from codex_link import (STATE, Observer, Rejected, active_sessions, active_compactions,
-                        editor_status, live_action, ensure_loaded)
+                        editor_status, live_action, ensure_loaded, message_input, supports_attachments)
+import attachments
+from uploads import Uploads
 import limits
 import i18n
 from i18n import tr
 from storage import (PAGE_SIZE, Store, name, safe, visible, public_items, fingerprint, after_steer,
-                     from_relay, preview_title)
+                     from_relay, preview_title, input_digest)
 from formatting import literal
 import ui
 import new_dialog
@@ -53,6 +55,7 @@ class QueueTicket:
     origin: int | None
     expires: int
     panel: int | None = None
+    file_count: int = 0
 
 
 class Bot:
@@ -68,6 +71,7 @@ class Bot:
             store.put("language", language)
         self.select_language(language or "ru")
         self.drafts = {}
+        self.uploads = Uploads(self)
         self.tickets = {}
         self.new_prompts = {}
         self.presets = {}
@@ -91,6 +95,7 @@ class Bot:
         self.quick = ChatControls(self)
 
     def forget(self, tid, topic):
+        self.uploads.forget(topic)
         self.pending_loads.pop(tid, None)
         self.s.unbind(tid, topic)
         self.inbox.forget(topic)
@@ -313,6 +318,7 @@ class Bot:
 
     async def scan(self, initial=False):
         stamp = now()
+        self.drafts = {k: v for k, v in self.drafts.items() if v[0] > stamp}
         for forms in (self.presets, self.new_prompts, self.queue_editor.panels):
             for topic, form in list(forms.items()):
                 if form.expires <= stamp:
@@ -509,16 +515,16 @@ class Bot:
         info = (tr("↗  Открыть тему     ＋  Создать тему", "↗  Open topic     ＋  Create topic") if dialogs else tr("Нет доступных диалогов.", "No chats available."))
         await self.panel(topic, title + "\n\n" + info, rows + [[(tr("‹ Главная", "‹ Home"), "menu")]], source)
 
-    def draft(self, topic, tid, action, binding, text="", mid=None):
+    def draft(self, topic, tid, action, binding, text="", mid=None, files=None):
         self.drafts = {k: v for k, v in self.drafts.items() if v[0] > now()}
         key = secrets.token_hex(8)
-        self.drafts[key] = (now() + LIFETIME, topic, tid, action, binding, text, mid)
+        self.drafts[key] = (now() + LIFETIME, topic, tid, action, binding, text, mid, files)
         return key
 
-    async def compose(self, row, msg):
+    async def compose(self, row, msg, *, files=None):
         topic, tid = row["topic"], row["tid"]
         text = msg["text"].strip()
-        if not text or len(text) > 4096 or msg["date"] < now() - LIFETIME:
+        if not (text or files) or len(text) > 4096 or msg["date"] < now() - LIFETIME:
             await self.tg.send(topic, tr("Пришлите свежее сообщение от 1 до 4096 символов.", "Send a new message of 1 to 4096 characters."), PANEL)
             return
         binding = (await active_sessions()).get(tid)
@@ -527,13 +533,32 @@ class Bot:
         if self.queue.paused(tid):
             binding = None
         if not self.s.get("confirm_send", False) and not (self.session and re.fullmatch(r"[0-9]{6}", text)):
-            return await self.queue_text(topic, tid, binding, text, msg.get("message_id"))
-        key = self.draft(topic, tid, "write", binding, text, msg.get("message_id"))
+            return await self.queue_text(topic, tid, binding, text, msg.get("message_id"), files=files)
+        key = self.draft(topic, tid, "write", binding, text, msg.get("message_id"), files)
         await self.show_draft(key)
 
-    async def queue_text(self, topic, tid, binding, text, mid):
+    async def prepare_files(self, topic, tid, files, deadline=None):
+        if not files:
+            return []
+        inputs = await attachments.download(self.tg, files)
+        row = self.s.find(topic=topic)
+        if (not row or row["tid"] != tid or (deadline and deadline <= now())
+                or (self.session and not self.session.remaining())):
+            raise attachments.AttachmentError(tr("Вложение не отправлено. Проверьте тему и повторите отправку.",
+                                                 "Attachment not sent. Check the topic and try again."))
+        return inputs
+
+    async def enqueue(self, tid, text, inputs):
+        if inputs:
+            return await self.codex.enqueue(tid, text, attachments=inputs)
+        return await self.codex.enqueue(tid, text)
+
+    async def queue_text(self, topic, tid, binding, text, mid, *, files=None):
         try:
-            submitted = await self.codex.enqueue(tid, text)
+            inputs = await self.prepare_files(topic, tid, files)
+            submitted = await self.enqueue(tid, text, inputs)
+        except attachments.AttachmentError as exc:
+            return await self.tg.send(topic, str(exc), reply_to=mid)
         except Rejected:
             return await self.tg.send(topic, tr("Не удалось добавить сообщение в очередь.",
                                                 "Could not add the message to the queue."), reply_to=mid)
@@ -541,8 +566,12 @@ class Bot:
             return await self.tg.send(topic, tr("Нет подтверждения. Перед повтором проверьте очередь и историю.",
                                                 "Delivery unconfirmed. Check the queue and history before retrying."), reply_to=mid)
         key = secrets.token_hex(8)
-        ticket = QueueTicket(topic, tid, submitted, fingerprint(text), binding, mid, now() + LIFETIME)
-        rows = ui.queue_buttons(key, binding)
+        digest = input_digest(message_input(text, inputs)) if inputs else fingerprint(text)
+        live = binding
+        if binding and inputs and not await supports_attachments(binding):
+            live = None
+        ticket = QueueTicket(topic, tid, submitted, digest, live, mid, now() + LIFETIME, file_count=len(inputs))
+        rows = ui.queue_buttons(key, live)
         status = tr("🕓 Сообщение добавлено в очередь.", "🕓 Message added to the queue.")
         paused = self.queue.paused(tid)
         if paused:
@@ -642,34 +671,48 @@ class Bot:
         if not item:
             return gone
         parts = item["input"]
-        if (len(parts) != 1 or parts[0].get("type") != "text"
-                or fingerprint(parts[0]["text"]) != ticket.digest):
+        if ticket.file_count:
+            unchanged = input_digest(parts) == ticket.digest
+        else:
+            unchanged = (len(parts) == 1 and parts[0].get("type") == "text"
+                         and fingerprint(parts[0]["text"]) == ticket.digest)
+        if not unchanged:
             return tr("Сообщение изменено в редакторе. Очередь не менялась.",
                       "The message was edited in the editor. The queue is unchanged.")
+        if op == "promote" and ticket.file_count and not await supports_attachments(ticket.binding):
+            return tr("Вложение осталось в очереди. Для быстрой отправки обновите окно VS Code.",
+                      "Attachment left in the queue. Reload the VS Code window to use Send now.")
         # Only a confirmed deletion of this submission authorizes live delivery.
         if not await self.codex.remove_queued(tid, submitted):
             return gone
         if op == "withdraw":
             return tr("✓ Отправка отменена.", "✓ Sending cancelled.")
-        text = parts[0]["text"]
-        result = await self.send_live(ticket.topic, tid, "steer", ticket.binding, text, ticket.origin)
+        text = parts[0]["text"] if len(parts) > ticket.file_count else ""
+        # The editor adds optional fields (e.g. detail=null) to queued images.
+        inputs = [dict(type="image", url=p["url"]) if p["type"] == "image"
+                  else dict(type="text", text=p["text"], text_elements=[])
+                  for p in parts[len(parts) - ticket.file_count:]]
+        result = await self.send_live(ticket.topic, tid, "steer", ticket.binding, text, ticket.origin, inputs)
         if result == "ok":
             return tr("⚡ Сообщение передано в текущую задачу.", "⚡ Message sent to the current task.")
         if result == "stale":
             # The editor rejected the turn precondition before submitting anything.
-            await self.codex.enqueue(tid, text)
+            await self.enqueue(tid, text, inputs)
             return tr("Задача завершилась. Сообщение возвращено в очередь.",
                       "The task finished. The message was returned to the queue.")
         return tr("Сообщение снято с очереди. Отправка в текущую задачу не подтверждена. Проверьте историю.",
                   "Removed from the queue. Delivery to the current task is unconfirmed. Check the chat history.")
 
     async def show_draft(self, key):
-        deadline, topic, tid, _, binding, text, mid = self.drafts[key]
+        deadline, topic, tid, _, binding, text, mid, files = self.drafts[key]
         choices = [[(tr("В очередь", "Add to queue"), "enqueue:" + key), (tr("Отмена", "Cancel"), "cancel:" + key)]]
-        if binding:
+        if binding and (not files or await supports_attachments(binding)):
             choices.insert(0, [(tr("⚡ Скорректировать сейчас", "⚡ Steer now"), "steer:" + key)])
         hint = tr("Задача выполняется", "Task in progress") if binding else tr("Доступна очередь", "Ready to queue")
         preview = literal(ui.shorten(safe(text), 160))
+        if files:
+            names = ["📎 " + literal(safe(attachments.describe(f))) for f in files]
+            preview = "\n> ".join(filter(None, [preview, *names]))
         # A lost response can mean Telegram already displayed the card. Both copies
         # share a single-use draft key. Never repeat dispatch, enqueue or steer.
         for attempt in range(2):
@@ -748,7 +791,7 @@ class Bot:
         draft = self.drafts.get(key)
         if not draft or draft[1:3] != (topic, tid) or draft[0] < now():
             return tr("Кнопка устарела. Пришлите сообщение заново.", "This button has expired. Send the message again.")
-        _, _, _, kind, binding, text, mid = draft
+        deadline, _, _, kind, binding, text, mid, files = draft
         if op == "cancel":
             self.drafts.pop(key)
             return tr("Отменено.", "Cancelled.")
@@ -758,13 +801,20 @@ class Bot:
         elif kind != op or op != "stop":
             return tr("Неверная кнопка.", "Invalid button.")
         self.drafts.pop(key)
+        if files and op == "steer" and not await supports_attachments(binding):
+            return tr("Вложение не отправлено. Выполните Developer: Reload Window в VS Code и повторите.",
+                      "Attachment not sent. Run Developer: Reload Window in VS Code and try again.")
+        try:
+            inputs = await self.prepare_files(topic, tid, files, deadline)
+        except attachments.AttachmentError as exc:
+            return str(exc)
         if op == "enqueue":
-            submitted = await self.codex.enqueue(tid, text)
+            submitted = await self.enqueue(tid, text, inputs)
             status = tr("🕓 Добавлено в очередь. ", "🕓 Added to queue. ")
             if not queued:
                 return status + await self.load_dialog(tid, submitted)
             return await queued(status, submitted)
-        result = await self.send_live(topic, tid, op, binding, text, mid)
+        result = await self.send_live(topic, tid, op, binding, text, mid, inputs)
         if result == "ok":
             if op == "steer":
                 return tr("⚡ Codex принял корректировку.", "⚡ Codex accepted your correction.")
@@ -773,16 +823,18 @@ class Bot:
             return tr("Нет подтверждения от VS Code. Проверьте диалог перед повтором. Очередь не менялась.", "No confirmation from VS Code. Check the chat before retrying. The queue is unchanged.")
         return tr("Текущая задача сменилась или недоступна. В очередь ничего не отправлено.", "The task changed or is unavailable. Nothing was queued.")
 
-    async def send_live(self, topic, tid, op, binding, text, mid):
+    async def send_live(self, topic, tid, op, binding, text, mid, inputs=None):
         if self.queue.paused(tid):
             return "stale"
         if op == "steer":
             # Install the marker before the RPC. A reply can arrive before its acknowledgement.
             previous = self.s.get("follow:" + tid)
             marker = {"turn": binding[1], "hash": fingerprint(text), "topic": topic, "mid": mid}
+            if inputs:
+                marker["input_hash"] = input_digest(message_input(text, inputs))
             self.s.put("follow:" + tid, marker)
             self.watch[tid] = now() + 90
-        result = await live_action(binding, op, tid, text)
+        result = await live_action(binding, op, tid, text, **({"attachments": inputs} if inputs else {}))
         if op == "stop" and result == "ok":
             self.queue.pause(tid, binding[1])
             self.quick.stops.pop(tid, None)
@@ -1019,6 +1071,7 @@ class Bot:
 
     def clear_pending(self):
         self.drafts.clear()
+        self.uploads.clear()
         self.quick.stops.clear()
         self.queue_editor.clear()
         self.tickets.clear()
@@ -1121,9 +1174,12 @@ class Bot:
     async def dispatch(self, query, msg, topic):
         if self.session and not self.ready:
             await self.setup()
+        if (self.uploads.pending and not query and (msg.get("text") or self.is_attachment(msg))
+                and not (msg.get("text") or "").lstrip().startswith("/")):
+            await self.uploads.flush(before=(topic, msg.get("media_group_id")))
         async with self.topic_lock:
             row = self.s.find(topic=topic) if topic else None
-            if row and (query or msg.get("text")):
+            if row and (query or msg.get("text") or self.is_attachment(msg)):
                 self.s.touch(row["tid"])
         if query:
             data = query.get("data", "")
@@ -1150,12 +1206,11 @@ class Bot:
             elif (row or topic in (None, self.home, 1)
                   or self.unlinked_topic(topic) and msg["message_id"] == self.s.get("panel:" + str(topic))):
                 await self.buttons(topic, row, data, msg["message_id"])
+        elif self.is_attachment(msg):
+            await self.uploads.receive(row, msg, topic)
         elif msg.get("rich_message") and not msg.get("text"):
             await self.tg.send(topic, tr("Сообщение не отправлено. Пришлите его обычным текстом без сложного оформления.",
                                          "Message not sent. Send it as plain text without rich formatting."))
-        elif self.is_attachment(msg):
-            await self.tg.send(topic, tr("Вложение не отправлено. Пришлите текст в тему диалога.",
-                                         "Attachment not sent. Send text in the chat topic."))
         elif msg.get("text"):
             command = msg["text"].strip()
             name, sep, username = command.partition("@")
@@ -1210,7 +1265,8 @@ class Bot:
         delay = 1
         while True:
             try:
-                events = await self.tg.call("getUpdates", offset=self.s.get("offset", 0), timeout=10)
+                events = await self.tg.call("getUpdates", offset=self.s.get("offset", 0),
+                                            timeout=1 if self.uploads.pending else 10)
                 delay = 1
             except Exception as exc:
                 if isinstance(exc, ApiError) and exc.code in (401, 409):
@@ -1231,6 +1287,13 @@ class Bot:
                         raise
                     kind = "button" if "callback_query" in update else "message"
                     logging.warning("Handling %s failed (%s), action will not be replayed", kind, type(exc).__name__)
+            if self.uploads.pending:
+                try:
+                    await self.uploads.flush()
+                except Exception as exc:
+                    if isinstance(exc, ApiError) and exc.code in (401, 409):
+                        raise
+                    logging.warning("Handling album failed (%s), action will not be replayed", type(exc).__name__)
 
 
 async def main():

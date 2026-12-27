@@ -86,14 +86,14 @@ def settings(s):
     def flag(k, default=True):
         return "🟢" if s.get(k, default) else "⚪"
     text = tr(
-        "**Настройки**\n\nЕсли «Подтверждать отправку» выключено, текст в теме диалога сразу попадает в очередь. "
+        "**Настройки**\n\nЕсли «Подтверждать отправку» выключено, текст и вложения в теме диалога сразу попадают в очередь. "
         "Команды с / обрабатывает бот.\n\n"
         "«Мои сообщения» пересылает текст из VS Code во все темы с включёнными уведомлениями. "
         "Текст может содержать личные данные.\n\n"
         "В Telegram остаются **{} последних тем**. "
         "Когда появится следующая, бот удалит самую старую вместе с сообщениями. "
         "Переписка в VS Code сохранится.",
-        "**Settings**\n\nWhen “Confirm sending” is off, messages in chat topics go straight to the queue. "
+        "**Settings**\n\nWhen “Confirm sending” is off, text and attachments in chat topics go straight to the queue. "
         "The bot handles slash commands locally.\n\n"
         "“My messages” forwards your text from VS Code to all unmuted topics. "
         "It may contain private information.\n\n"
@@ -121,8 +121,8 @@ def controls(row, active, confirm_send=False, *, resume=None):
         hint = tr("⏸ Очередь на паузе. Можно изменить или удалить сообщения. Для запуска нажмите **Продолжить**.",
                   "⏸ Queue paused. Edit or remove messages, then tap **Resume** to start.")
     elif not confirm_send:
-        hint = tr("Текст сразу попадёт в очередь. Пока сообщение ожидает отправки, его можно отменить.",
-                  "Messages go straight to the queue. You can cancel a message while it is waiting.")
+        hint = tr("Текст, фото и файлы JPG, PNG, WebP, MD и TXT сразу попадут в очередь. Пока сообщение ждёт, его можно отменить.",
+                  "Text, photos and JPG, PNG, WebP, MD and TXT files go straight to the queue. You can cancel a waiting message.")
         if active:
             hint += tr("\n\n🟢 Чтобы уточнить текущую задачу, нажмите **Отправить сейчас**.",
                        "\n\n🟢 To steer the current task, tap **Send now**.")
@@ -130,9 +130,9 @@ def controls(row, active, confirm_send=False, *, resume=None):
         hint = tr("🟢 Задача выполняется\n\nОтправьте уточнение и нажмите **Скорректировать сейчас**.",
                   "🟢 Task in progress\n\nSend a correction and tap **Steer now**.")
     else:
-        hint = tr("Нажмите **В очередь** после ввода текста. Бот загрузит диалог в открытом проекте VS Code. "
+        hint = tr("Пришлите текст, фото или файл и нажмите **В очередь**. Бот загрузит диалог в открытом проекте VS Code. "
                   "Если в очереди уже есть сообщения, загрузка запустит их обработку.",
-                  "Enter your message and tap **Add to queue**. The bot will load the chat in the open "
+                  "Send text, a photo or a file and tap **Add to queue**. The bot will load the chat in the open "
                   "VS Code project. Loading the chat starts processing any messages already in the queue.")
     mute = tr("🔔 Включить", "🔔 Unmute") if row["muted"] else tr("🔕 Тишина", "🔕 Mute")
     rows = [[(tr("История", "History"), "history"), (tr("Очередь", "Queue"), "queue")],

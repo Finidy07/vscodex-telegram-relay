@@ -214,3 +214,11 @@ class Store:
 
     def seen(self, tid, event):
         return self.db.execute("SELECT 1 FROM seen WHERE tid=? AND event=?", (tid, event)).fetchone()
+
+    def mark_form(self, tid, topic, mid):
+        # Keep only message IDs so a reply to an old prompt cannot start a task after restart.
+        if type(mid) is int:
+            self.mark(tid, f"form:{topic}:{mid}")
+
+    def was_form(self, tid, topic, mid):
+        return bool(self.seen(tid, f"form:{topic}:{mid}"))

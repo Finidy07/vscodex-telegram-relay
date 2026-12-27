@@ -287,7 +287,7 @@ class Access(unittest.IsolatedAsyncioTestCase):
         from test_questions import FIELDS, request_input
         self.clock.return_value = 1111111109
         await self.client.handle(self.message("/unlock 081804"))
-        self.tg.send.return_value = 5
+        self.tg.send.return_value = 55
         state = MagicMock()
         (state / "bridge").glob.return_value = [Path("/mock/window.sock")]
         self.enterContext(patch("questions.STATE", state))
@@ -311,6 +311,7 @@ class Access(unittest.IsolatedAsyncioTestCase):
             card.answers.append("draft")
         await self.client.handle(self.message("/lock"))
         self.assertFalse(inbox.cards)
+        self.tg.send.return_value = 5
         self.clock.return_value = 1111111111
         await self.client.handle(self.message("/unlock 050471"))
         self.assertTrue(self.session.remaining())
@@ -320,6 +321,11 @@ class Access(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tg.send.await_count, 2)
         self.assertEqual(len(inbox.cards), 2)
         self.assertTrue(old.isdisjoint(inbox.cards))
+        # A reply to a retired card must not become an ordinary queued task.
+        old_card = {"message_id": 55, "from": {"id": self.tg.bot_id}}
+        await self.client.handle(self.message("late reply", reply_to_message=old_card))
+        self.editor.enqueue.assert_not_awaited()
+        self.assertIn("expired", self.tg.send.await_args.args[1])
         for key in old:
             await self.client.handle(self.button(f"q:{key}:0:0"))
         self.assertTrue(all(not card.answers for card in inbox.cards.values()))

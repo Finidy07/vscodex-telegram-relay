@@ -104,6 +104,10 @@ class Observer:
     async def queued(self, thread):
         return (await self._call("thread/queue/list", threadId=thread))["data"]
 
+    async def remove_queued(self, thread, submission):
+        result = await self._call("thread/queue/delete", threadId=thread, queuedSubmissionId=submission)
+        return result["deleted"] is True
+
     async def enqueue(self, thread, text):
         # The submission goes via stdio, never the process list or shell.
         # A client ID survives queue delivery and is distinct from the submission ID.

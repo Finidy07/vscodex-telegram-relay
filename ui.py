@@ -21,6 +21,27 @@ def refresh_buttons():
 refresh_buttons()
 
 
+def bot_commands(totp_enabled):
+    entries = [
+        ("menu", tr("Показать главное меню здесь", "Show the main menu here")),
+        ("home", tr("Открыть или создать тему управления", "Open or recreate the controls topic")),
+        ("dialogs", tr("Открыть список диалогов", "Browse chats")),
+        ("new", tr("Новый диалог в текущем проекте", "Start a new chat in this project")),
+        ("active", tr("Показать активные задачи", "Show active tasks")),
+        ("limits", tr("Показать остаток лимитов и время сброса", "Check remaining quota and reset times")),
+        ("history", tr("История текущего диалога", "Show recent messages in this chat")),
+        ("draft", tr("Вернуть кнопки последнего черновика", "Show the latest draft controls")),
+        ("settings", tr("Настроить пересылку и уведомления", "Manage forwarding and notifications")),
+        ("language", tr("Сменить язык", "Change language")),
+    ]
+    if totp_enabled:
+        entries += [
+            ("unlock", tr("Войти по одноразовому коду", "Unlock with a one-time code")),
+            ("lock", tr("Закрыть доступ", "Lock access now")),
+        ]
+    return [{"command": name, "description": text} for name, text in entries]
+
+
 def shorten(text, width):
     text = " ".join(text.split())
     return text if len(text) <= width else text[:width-1].rstrip() + "…"
@@ -62,25 +83,43 @@ def settings(s):
     def flag(k, default=True):
         return "🟢" if s.get(k, default) else "⚪"
     text = tr(
-        "**Настройки**\n\n«Мои сообщения» пересылает текст из VS Code во все темы с включёнными уведомлениями. "
+        "**Настройки**\n\nЕсли «Подтверждать отправку» выключено, текст в теме диалога сразу попадает в очередь. "
+        "Команды с / обрабатывает бот.\n\n"
+        "«Мои сообщения» пересылает текст из VS Code во все темы с включёнными уведомлениями. "
         "Текст может содержать личные данные.\n\n"
         "В Telegram остаются **{} последних тем**. "
         "Когда появится следующая, бот удалит самую старую вместе с сообщениями. "
         "Переписка в VS Code сохранится.",
-        "**Settings**\n\n“My messages” forwards your text from VS Code to all unmuted topics. "
+        "**Settings**\n\nWhen “Confirm sending” is off, messages in chat topics go straight to the queue. "
+        "The bot handles slash commands locally.\n\n"
+        "“My messages” forwards your text from VS Code to all unmuted topics. "
         "It may contain private information.\n\n"
         "Telegram keeps the **{} most recent topics**. When a new topic opens, the bot deletes "
         "the oldest topic and its messages. Your chats stay in VS Code.")
     return (text.format(s.max_topics),
             [[(flag("relay") + tr(" Ответы и ход работы", " Answers and progress"), "relay")],
              [(flag("my_messages", False) + tr(" Мои сообщения", " My messages"), "my_messages")],
+             [(flag("confirm_send", False) + tr(" Подтверждать отправку", " Confirm sending"), "confirm_send")],
              [(flag("alerts") + tr(" Изменения лимитов", " Limit changes"), "alerts")],
              [(tr("🌐 Язык", "🌐 Language"), "language")],
              [(tr("‹ Главная", "‹ Home"), "menu")]])
 
 
-def controls(row, active):
+def queue_buttons(key, active):
+    buttons = [(tr("Отменить", "Cancel"), "withdraw:" + key)]
     if active:
+        buttons.insert(0, (tr("Отправить сейчас", "Send now"), "promote:" + key))
+    return [buttons]
+
+
+def controls(row, active, confirm_send=False):
+    if not confirm_send:
+        hint = tr("Текст сразу попадёт в очередь. Пока сообщение ожидает отправки, его можно отменить.",
+                  "Messages go straight to the queue. You can cancel a message while it is waiting.")
+        if active:
+            hint += tr("\n\n🟢 Чтобы уточнить текущую задачу, нажмите **Отправить сейчас**.",
+                       "\n\n🟢 To steer the current task, tap **Send now**.")
+    elif active:
         hint = tr("🟢 Задача выполняется\n\nОтправьте уточнение и нажмите **Скорректировать сейчас**.",
                   "🟢 Task in progress\n\nSend a correction and tap **Steer now**.")
     else:

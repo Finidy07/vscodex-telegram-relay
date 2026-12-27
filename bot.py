@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Private, button-driven Telegram companion for VS Code in WSL."""
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime
 import fcntl
 import http.client
@@ -38,6 +39,18 @@ def now():
     return int(time.time())
 
 
+@dataclass
+class QueueTicket:
+    topic: int
+    tid: str
+    submission: str
+    digest: str
+    binding: tuple | None
+    origin: int | None
+    expires: int
+    panel: int | None = None
+
+
 class Bot:
     def __init__(self, tg, codex, store, session=None):
         self.tg, self.codex, self.s = tg, codex, store
@@ -51,9 +64,12 @@ class Bot:
             store.put("language", language)
         self.select_language(language or "ru")
         self.drafts = {}
+        self.tickets = {}
         self.new_prompts = {}
         self.topic_lock = asyncio.Lock()
-        self.quota_lock = asyncio.Lock()
+        self.control_lock = asyncio.Lock()
+        self.commands_changed = asyncio.Event()
+        self.commands_changed.set()
         self.pages = {}
         self.watch = {}
         self.retry_scan = {}
@@ -72,6 +88,7 @@ class Bot:
         self.inbox.forget(topic)
         self.new_prompts.pop(topic, None)
         self.drafts = {k: v for k, v in self.drafts.items() if v[1] != topic}
+        self.tickets = {k: v for k, v in self.tickets.items() if v.topic != topic}
 
     async def trim(self):
         # Caller holds topic_lock across delivery, deletion and unbinding.
@@ -147,38 +164,114 @@ class Bot:
         await self.panel(topic, "🌐 **English / Русский**\n\nChoose your language · Выберите язык",
                          [[("English", "language:en"), ("Русский", "language:ru")]], source)
 
+    async def command_menu(self):
+        # Registration must never delay polling, including while locked.
+        while True:
+            await self.commands_changed.wait()
+            self.commands_changed.clear()
+            try:
+                await self.tg.sync_commands(ui.bot_commands(self.session is not None))
+            except (ApiError, OSError, http.client.HTTPException, ValueError) as exc:
+                logging.warning("Command menu update postponed (%s)", type(exc).__name__)
+                await asyncio.sleep(60)
+                self.commands_changed.set()
+
+    def control_missing(self):
+        return self.home is not None and self.s.get("control_missing") == self.home
+
+    def mark_missing(self, topic):
+        # Keep the old ID so setup can distinguish deletion from a new install.
+        if topic and topic == self.home:
+            self.s.put("control_missing", topic)
+            self.s.put("panel:" + str(topic), None)
+            self.s.put("quota_card", {})
+            if self.s.get("lock_topic", topic) == topic:
+                self.s.put("lock_prompt", None)
+                self.s.put("lock_topic", None)
+
+    async def create_control(self):
+        title = self.control_title()
+        self.home = await self.tg.topic(title)
+        self.s.put("control", self.home)
+        self.s.put("control_missing", None)
+        self.s.put("control_title", title)
+        self.s.put("panel_language", None)
+
+    async def control_panel(self, source=None):
+        if not self.s.get("language"):
+            await self.language_menu(self.home, source)
+        else:
+            await self.panel(self.home, ui.dashboard(self.s, await active_sessions()), HOME, source)
+            self.s.put("panel_language", i18n.language())
+
+    async def open_home(self, topic):
+        try:
+            async with self.control_lock:
+                if self.home and not self.control_missing():
+                    # Editing the saved panel also checks the destination. A deleted
+                    # message is replaced in-place by Telegram.panel.
+                    source = self.s.get("panel:" + str(self.home)) if topic != self.home else None
+                    try:
+                        await self.control_panel(source)
+                    except ApiError as exc:
+                        if not exc.missing_topic:
+                            raise
+                        self.mark_missing(self.home)
+                if not self.home or self.control_missing():
+                    await self.create_control()
+                    await self.control_panel()
+                target = self.home
+        except (ApiError, OSError, http.client.HTTPException, json.JSONDecodeError):
+            await self.tg.send(topic, tr("Не удалось открыть тему управления. Проверьте список тем и повторите /home.",
+                                         "Could not open the controls. Check the topic list and retry /home."), quiet=True)
+            return
+        if topic != target:
+            await self.tg.send(topic, self.control_title(),
+                               [[(tr("Открыть управление ↗", "Open controls ↗"), f"topic:{target}")]], quiet=True)
+
     async def sync_control_title(self):
         title = self.control_title()
-        if self.home and self.s.get("control_title") != title:
+        if self.home and not self.control_missing() and self.s.get("control_title") != title:
             try:
                 await self.tg.rename(self.home, title)
                 self.s.put("control_title", title)
-            except (ApiError, OSError):
-                logging.warning("Could not rename the control topic")
+            except (ApiError, OSError) as exc:
+                if isinstance(exc, ApiError) and exc.missing_topic:
+                    self.mark_missing(self.home)
+                else:
+                    logging.warning("Could not rename the control topic")
 
     async def setup(self):
         self.home = self.s.get("control")
         if self.session and not self.session.remaining():
             try:
                 topic = self.s.get("lock_topic", self.home) if self.s.get("lock_prompt") else self.home
-                await self.show_lock(topic)
+                if topic == self.home and self.control_missing():
+                    topic = None
+                try:
+                    await self.show_lock(topic)
+                except ApiError as exc:
+                    if not topic or not exc.missing_topic:
+                        raise
+                    self.mark_missing(topic)
+                    await self.show_lock(None)
             except (ApiError, OSError):
                 logging.warning("Could not send the lock prompt")
             logging.info("Telegram ready. Authenticator code required.")
             return
         if not self.home:
-            self.home = await self.tg.topic(self.control_title())
-            self.s.put("control", self.home)
-            self.s.put("control_title", self.control_title())
+            await self.create_control()
         await self.sync_control_title()
         await self.scan(initial=True)
         # A dropped welcome panel must not stall workers after a successful unlock.
         self.ready = True
-        if not self.s.get("language"):
-            await self.language_menu(self.home)
-        elif self.s.get("panel_language") != i18n.language():
-            await self.panel(self.home, ui.dashboard(self.s, await active_sessions()), HOME)
-            self.s.put("panel_language", i18n.language())
+        if not self.control_missing() and (not self.s.get("language") or self.s.get("panel_language") != i18n.language()):
+            try:
+                await self.control_panel()
+            except ApiError as exc:
+                if not exc.missing_topic:
+                    raise
+                self.mark_missing(self.home)
         logging.info("Telegram ready. Private topics enabled. Observer online.")
 
     def index(self, data):
@@ -309,13 +402,23 @@ class Bot:
             self.s.mark(tid, key)
 
     async def quota(self):
-        async with self.quota_lock:
+        async with self.control_lock:
             snapshot = await self.codex.quota()
             state, changes = limits.update(self.s.get("quota", {}), snapshot, now())
-            await limits.refresh_card(self.s, self.tg, self.home, state, changes, PANEL)
+            if self.home and not self.control_missing():
+                try:
+                    await limits.refresh_card(self.s, self.tg, self.home, state, changes, PANEL)
+                except ApiError as exc:
+                    if not exc.missing_topic:
+                        raise
+                    self.mark_missing(self.home)
             self.s.put("quota", state)
             self.s.put("quota_at", now())
-            return tr("**Лимиты Codex**   ·   ", "**Codex limits**   ·   ") + ui.clock(now()) + "\n\n" + limits.bars(state)
+            text = tr("**Лимиты Codex**   ·   ", "**Codex limits**   ·   ") + ui.clock(now()) + "\n\n" + limits.bars(state)
+            if self.control_missing():
+                text += tr("\n\nТема управления удалена. Создать заново — /home.",
+                           "\n\nThe controls topic was deleted. Use /home to create it again.")
+            return text
 
     async def periodic(self, op, seconds):
         while True:
@@ -368,8 +471,103 @@ class Bot:
             await self.tg.send(topic, tr("Пришлите свежее сообщение от 1 до 4096 символов.", "Send a new message of 1 to 4096 characters."), PANEL)
             return
         binding = (await active_sessions()).get(tid)
+        if not self.s.get("confirm_send", False) and not (self.session and re.fullmatch(r"[0-9]{6}", text)):
+            return await self.queue_text(topic, tid, binding, text, msg.get("message_id"))
         key = self.draft(topic, tid, "write", binding, text, msg.get("message_id"))
         await self.show_draft(key)
+
+    async def queue_text(self, topic, tid, binding, text, mid):
+        try:
+            submitted = await self.codex.enqueue(tid, text)
+        except Rejected:
+            return await self.tg.send(topic, tr("Не удалось добавить сообщение в очередь.",
+                                                "Could not add the message to the queue."), reply_to=mid)
+        except (OSError, ValueError, KeyError):
+            return await self.tg.send(topic, tr("Нет подтверждения. Перед повтором проверьте очередь и историю.",
+                                                "Delivery unconfirmed. Check the queue and history before retrying."), reply_to=mid)
+        key = secrets.token_hex(8)
+        ticket = QueueTicket(topic, tid, submitted, fingerprint(text), binding, mid, now() + LIFETIME)
+        self.tickets[key] = ticket
+        rows = ui.queue_buttons(key, binding)
+        status = tr("🕓 Сообщение добавлено в очередь.", "🕓 Message added to the queue.")
+        notice = self.tg.send(topic, status, rows, True, reply_to=mid)
+        if binding:
+            ticket.panel = await notice
+            return
+        # Loading the project must not depend on Telegram acknowledging the receipt.
+        ticket.panel, info = await asyncio.gather(notice, self.load_dialog(tid, submitted, errors_only=True))
+        if info:
+            await self.tg.panel(topic, status + "\n" + info, rows, ticket.panel)
+
+    async def refresh_tickets(self):
+        # Drop obsolete actions without creating another message or touching other queue items.
+        queues = {}
+        for key, ticket in list(self.tickets.items()):
+            if ticket.expires > now():
+                if not ticket.panel:
+                    continue
+                if ticket.tid not in queues:
+                    queues[ticket.tid] = {q["id"] for q in await self.codex.queued(ticket.tid)}
+                if ticket.submission in queues[ticket.tid]:
+                    continue
+            if self.tickets.get(key) is ticket:
+                self.tickets.pop(key)
+                if ticket.panel:
+                    await self.tg.clear_buttons(ticket.panel)
+
+    async def queue_action(self, row, op, key, source):
+        topic, tid = row["topic"], row["tid"]
+        ticket = self.tickets.get(key)
+        if (not ticket or ticket.expires <= now() or (ticket.topic, ticket.tid) != (topic, tid)
+                or (ticket.panel and source != ticket.panel) or (op == "promote" and not ticket.binding)):
+            await self.tg.send(topic, tr("Кнопка устарела. Проверьте очередь и историю.",
+                                         "Button expired. Check the queue and history."), quiet=True)
+            return
+        # A different task cannot take this correction. Keep cancellation available.
+        if op == "promote" and (await active_sessions()).get(tid) != ticket.binding:
+            if self.tickets.get(key) is ticket:
+                ticket.binding = None
+                await self.tg.panel(topic, tr("Задача сменилась. Сообщение осталось в очереди, если его ещё не забрали.",
+                                              "The task changed. The message stays queued until picked up."),
+                                    ui.queue_buttons(key, None), source)
+            return
+        if self.tickets.pop(key, None) is not ticket:
+            return
+        try:
+            text = await self.change_submission(ticket, op)
+        except (OSError, Rejected, ValueError, KeyError):
+            text = tr("Действие не подтверждено. Перед повтором проверьте очередь и историю.",
+                      "Action unconfirmed. Check the queue and history before retrying.")
+        await self.tg.panel(topic, text, [], source)
+
+    async def change_submission(self, ticket, op):
+        tid, submitted = ticket.tid, ticket.submission
+        gone = tr("Сообщения уже нет в очереди. Проверьте историю диалога.",
+                  "This message has already left the queue. Check the chat history.")
+        item = next((q for q in await self.codex.queued(tid) if q["id"] == submitted), None)
+        if not item:
+            return gone
+        parts = item["input"]
+        if (len(parts) != 1 or parts[0].get("type") != "text"
+                or fingerprint(parts[0]["text"]) != ticket.digest):
+            return tr("Сообщение изменено в редакторе. Очередь не менялась.",
+                      "The message was edited in the editor. The queue is unchanged.")
+        # Only a confirmed deletion of this submission authorizes live delivery.
+        if not await self.codex.remove_queued(tid, submitted):
+            return gone
+        if op == "withdraw":
+            return tr("✓ Отправка отменена.", "✓ Sending cancelled.")
+        text = parts[0]["text"]
+        result = await self.send_live(ticket.topic, tid, "steer", ticket.binding, text, ticket.origin)
+        if result == "ok":
+            return tr("⚡ Сообщение передано в текущую задачу.", "⚡ Message sent to the current task.")
+        if result == "stale":
+            # The editor rejected the turn precondition before submitting anything.
+            await self.codex.enqueue(tid, text)
+            return tr("Задача завершилась. Сообщение возвращено в очередь.",
+                      "The task finished. The message was returned to the queue.")
+        return tr("Сообщение снято с очереди. Отправка в текущую задачу не подтверждена. Проверьте историю.",
+                  "Removed from the queue. Delivery to the current task is unconfirmed. Check the chat history.")
 
     async def show_draft(self, key):
         deadline, topic, tid, _, binding, text, mid = self.drafts[key]
@@ -406,11 +604,13 @@ class Bot:
             "Нет активного черновика. Перед повторной отправкой проверьте историю и очередь.",
             "No active draft. Check history and the queue before resending."), CONTROLS)
 
-    async def load_dialog(self, tid, submitted=None):
+    async def load_dialog(self, tid, submitted=None, *, errors_only=False):
         """Defer only a lookup that failed before a resume RPC was sent."""
         async with self.load_lock:
             self.pending_loads.pop(tid, None)
             state = await ensure_loaded(tid)
+            if errors_only and state in ("idle", "active", "resumed"):
+                return ""
             if state in RETRY_LOOKUP:
                 try:
                     ids = tuple(q["id"] for q in await self.codex.queued(tid))
@@ -471,6 +671,14 @@ class Bot:
             elif isinstance(outcome, BaseException):
                 raise outcome
             return status + outcome
+        result = await self.send_live(topic, tid, op, binding, text, mid)
+        if result == "ok":
+            return tr("⚡ Codex принял корректировку.", "⚡ Codex accepted your correction.") if op == "steer" else tr("⏹ Codex принял запрос остановки.", "⏹ Codex accepted your stop request.")
+        if result == "timeout":
+            return tr("Нет подтверждения от VS Code. Проверьте диалог перед повтором. Очередь не менялась.", "No confirmation from VS Code. Check the chat before retrying. The queue is unchanged.")
+        return tr("Текущая задача сменилась или недоступна. В очередь ничего не отправлено.", "The task changed or is unavailable. Nothing was queued.")
+
+    async def send_live(self, topic, tid, op, binding, text, mid):
         if op == "steer":
             # Install the marker before the RPC. A reply can arrive before its acknowledgement.
             previous = self.s.get("follow:" + tid)
@@ -481,11 +689,7 @@ class Bot:
         if op == "steer" and result not in ("ok", "timeout"):
             if self.s.get("follow:" + tid) == marker:
                 self.s.put("follow:" + tid, previous)
-        if result == "ok":
-            return tr("⚡ Codex принял корректировку.", "⚡ Codex accepted your correction.") if op == "steer" else tr("⏹ Codex принял запрос остановки.", "⏹ Codex accepted your stop request.")
-        if result == "timeout":
-            return tr("Нет подтверждения от VS Code. Проверьте диалог перед повтором. Очередь не менялась.", "No confirmation from VS Code. Check the chat before retrying. The queue is unchanged.")
-        return tr("Текущая задача сменилась или недоступна. В очередь ничего не отправлено.", "The task changed or is unavailable. Nothing was queued.")
+        return result
 
     async def buttons(self, topic, row, data, source=None):
         op, _, arg = data.partition(":")
@@ -494,6 +698,7 @@ class Bot:
         elif op == "language" and arg in ("en", "ru"):
             self.s.put("language", arg)
             self.select_language(arg)
+            self.commands_changed.set()
             await self.sync_control_title()
             await self.panel(topic, ui.dashboard(self.s, await active_sessions()), HOME, source)
             self.s.put("panel_language", arg)
@@ -523,9 +728,11 @@ class Bot:
         elif op == "limits":
             snapshot = await self.quota()
             await self.panel(topic, snapshot, [[(tr("Обновить", "Refresh"), "limits"), (tr("‹ Главная", "‹ Home"), "menu")]], source)
-        elif op in ("settings", "relay", "alerts", "my_messages"):
+        elif op in ("settings", "relay", "alerts", "my_messages", "confirm_send"):
             if op == "my_messages":
                 self.s.put(op, 0 if self.s.get(op) else time.time_ns() // 1_000_000)
+            elif op == "confirm_send":
+                self.s.put(op, not self.s.get(op, False))
             elif op != "settings":
                 self.s.put(op, not self.s.get(op, True))
             await self.panel(topic, *ui.settings(self.s), source)
@@ -533,9 +740,9 @@ class Bot:
             d = self.s.find(index=int(arg))
             if d:
                 active = d["tid"] in await active_sessions()
-                target, mid = await self.post(d["tid"], *ui.controls(d, active))
+                target, mid = await self.post(d["tid"], *ui.controls(d, active, self.s.get("confirm_send", False)))
                 self.s.put("panel:" + str(target), mid)
-                if topic in (None, self.home) or self.s.find(topic=topic):
+                if topic in (None, self.home, 1) or self.s.find(topic=topic):
                     await self.panel(topic, tr("**Тема открыта**\n\n", "**Topic opened**\n\n") + literal(ui.label(d)),
                                      [[(tr("Перейти в тему ↗", "Open topic ↗"), f"topic:{target}")]] + PANEL, source)
         elif row:
@@ -544,11 +751,15 @@ class Bot:
                 if op == "mute":
                     self.s.db.execute("UPDATE dialogs SET muted=1-muted WHERE tid=?", (tid,))
                 d = self.s.dialog(tid)
-                await self.panel(topic, *ui.controls(d, tid in await active_sessions()), source)
+                await self.panel(topic, *ui.controls(d, tid in await active_sessions(), self.s.get("confirm_send", False)), source)
             elif op == "reply":
-                await self.tg.send(topic, tr(
+                hint = tr(
                     "**Ответ для Codex**\n\nНапишите сообщение в эту тему и выберите способ отправки.",
-                    "**Reply to Codex**\n\nEnter your message in this topic and choose how to send it."), quiet=True)
+                    "**Reply to Codex**\n\nEnter your message in this topic and choose how to send it.")
+                if not self.s.get("confirm_send", False):
+                    hint = tr("Напишите ответ в эту тему. Он сразу попадёт в очередь.",
+                              "Send your reply in this topic. It will go straight to the queue.")
+                await self.tg.send(topic, hint, quiet=True)
             elif op == "load":
                 await self.tg.send(topic, await self.load_dialog(tid), CONTROLS)
             elif op == "history":
@@ -583,6 +794,8 @@ class Bot:
                 await new_dialog.begin(self, row)
             elif op == "pick":
                 await new_dialog.tap(self, row, data, source)
+            elif op in ("promote", "withdraw"):
+                await self.queue_action(row, op, arg, source)
             elif op in ("steer", "enqueue", "stop", "cancel"):
                 progress = None
                 async def confirm_queue(status):
@@ -645,6 +858,7 @@ class Bot:
 
     def clear_pending(self):
         self.drafts.clear()
+        self.tickets.clear()
         self.new_prompts.clear()
         self.pending_loads.clear()
         self.inbox.reset_session()
@@ -763,21 +977,37 @@ class Bot:
             await self.tg.send(topic, tr("Вложение не отправлено. Пришлите текст в тему диалога.",
                                          "Attachment not sent. Send text in the chat topic."))
         elif msg.get("text"):
-            command = msg["text"].split("@")[0].strip()
+            command = msg["text"].strip()
+            name, sep, username = command.partition("@")
+            if sep and username.lower() == str(self.tg.username).lower():
+                command = name
+            if command == "/home":
+                return await self.open_home(topic)
             if topic not in (None, self.home, 1) and not row:
-                await self.tg.send(topic, tr("Эта тема не связана с диалогом. Откройте /menu в теме управления и выберите диалог. Сообщение не отправлено.",
-                                             "No chat is linked to this topic. Choose a chat from /menu in the controls topic. Message not sent."))
+                await self.tg.send(topic, tr("Эта тема не связана с диалогом. Откройте /home и выберите диалог. Сообщение не отправлено.",
+                                             "No chat is linked to this topic. Choose a chat from /home. Message not sent."))
                 return
             if command == "/language" or (command == "/start" and not self.s.get("language")):
                 await self.language_menu(topic)
+            elif command in ("/dialogs", "/active", "/limits", "/settings"):
+                await self.buttons(topic, row, "dialogs:0" if command == "/dialogs" else command[1:])
+            elif command in ("/new", "/history", "/draft"):
+                if not row:
+                    await self.tg.send(topic, tr("Откройте тему нужного диалога и повторите команду там.",
+                                                 "Open a chat topic and repeat the command there."), PANEL, True)
+                elif command == "/draft":
+                    await self.last_draft(row)
+                else:
+                    await self.buttons(topic, row, command[1:])
+            elif command.startswith("/") and command not in ("/menu", "/start"):
+                await self.tg.send(topic, tr("Команда не распознана. Откройте /menu. Текст не отправлен.",
+                                             "Unknown command. Open /menu. The text was not sent."), quiet=True)
             elif not row or command in ("/menu", "/start"):
                 hint = ""
                 if command not in ("/menu", "/start"):
                     hint = tr("Сообщение не отправлено. Откройте диалог и отправьте текст в его тему.\n\n",
                               "Message not sent. Open a chat and send the text in its topic.\n\n")
                 await self.panel(topic, hint + ui.dashboard(self.s, await active_sessions()), HOME)
-            elif command == "/draft":
-                await self.last_draft(row)
             elif await new_dialog.reply(self, row, msg):
                 return
             elif not await self.inbox.text(row, msg):
@@ -835,10 +1065,10 @@ async def main():
         else:
             await bot.setup()
         tasks = [asyncio.create_task(job) for job in (
-            bot.poll(), bot.periodic(bot.scan, 4), bot.periodic(bot.quota, 60),
+            bot.poll(), bot.command_menu(), bot.periodic(bot.scan, 4), bot.periodic(bot.quota, 60),
             bot.periodic(bot.compactions, 2),
             bot.periodic(bot.refresh_names, 60), bot.periodic(bot.inbox.poll, 3),
-            bot.periodic(bot.retry_loads, 5), quit_event.wait())]
+            bot.periodic(bot.retry_loads, 5), bot.periodic(bot.refresh_tickets, 5), quit_event.wait())]
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()

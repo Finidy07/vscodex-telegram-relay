@@ -130,6 +130,11 @@ class Picker:
         return unconfirmed()
 
 
+async def show(bot, topic, form):
+    await form.render(bot.tg, topic)
+    bot.s.mark_form(form.tid, topic, form.mid)
+
+
 async def begin(bot, row):
     topic, tid = row["topic"], row["tid"]
     window = await project_window(tid)
@@ -144,7 +149,7 @@ async def begin(bot, row):
         await bot.tg.send(topic, tr("Не удалось получить модели. ", "Couldn’t load the models. ") + restart_hint(), CONTROLS)
         return
     form = Picker(tid, window, result["models"])
-    await form.render(bot.tg, topic)
+    await show(bot, topic, form)
     bot.new_prompts[topic] = form
 
 
@@ -167,13 +172,18 @@ async def tap(bot, row, data, mid):
         form.model, form.effort = value, None
     elif op in ("levels", "level"):
         form.effort = value
-    await form.render(bot.tg, topic)
+    await show(bot, topic, form)
 
 
 async def reply(bot, row, msg):
     topic = row["topic"]
     form = bot.new_prompts.get(topic)
     ref = msg.get("reply_to_message") or {}
+    if (form and form.tid == row["tid"] and form.expires > time.time() and form.effort
+            and not form.text and not ref):
+        await bot.tg.send(topic, tr("Ответьте на приглашение «Новый диалог» через «Ответить» или отмените создание диалога. Текст не отправлен.",
+                                    "Reply directly to the new chat prompt or cancel it first. Your text was not sent."), quiet=True)
+        return True
     if (not form or ref.get("message_id") != form.mid or ref.get("message_thread_id") != topic
             or ref.get("from", {}).get("id") != bot.tg.bot_id or form.tid != row["tid"]):
         return False
@@ -190,5 +200,5 @@ async def reply(bot, row, msg):
         form.text = msg["text"]
         # The confirmation should be visible below the user's reply.
         form.mid = None
-        await form.render(bot.tg, topic)
+        await show(bot, topic, form)
     return True

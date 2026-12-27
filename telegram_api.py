@@ -21,7 +21,7 @@ class ApiError(Exception):
         self.wait = response.get("parameters", {}).get("retry_after", 2)
         detail = response.get("description", "").lower()
         self.missing_topic = self.code == 400 and any(k in detail for k in (
-            "thread not found", "message_thread_invalid", "topic_id_invalid", "topic_deleted"))
+            "thread not found", "topic not found", "message_thread_invalid", "topic_id_invalid", "topic_deleted"))
         self.unchanged = self.code == 400 and ("not modified" in detail or "not_modified" in detail)
         self.missing_message = self.code == 400 and any(k in detail for k in (
             "message to edit not found", "can't be edited", "message_id_invalid"))
@@ -104,10 +104,14 @@ class BotAPI:
 
     async def call(self, method, **params):
         if method in {"sendMessage", "sendRichMessage", "deleteMessage", "createForumTopic", "deleteForumTopic",
-                      "editForumTopic", "editMessageText"}:
+                      "editForumTopic", "editMessageText", "editMessageReplyMarkup", "getChatMenuButton", "setChatMenuButton"}:
             if not isinstance(self, Telegram):
                 raise ValueError("no private owner configured")
             params["chat_id"] = self.owner
+        elif method in {"getMyCommands", "setMyCommands"}:
+            if not isinstance(self, Telegram):
+                raise ValueError("no private owner configured")
+            params["scope"] = {"type": "chat", "chat_id": self.owner}
         elif method not in {"getMe", "getWebhookInfo", "getUpdates", "answerCallbackQuery"}:
             raise ValueError("unsupported operation")
         if method == "getUpdates":
@@ -150,6 +154,14 @@ class Telegram(BotAPI):
             raise ValueError("private owner required")
         super().__init__(token)
         self.owner = owner
+
+    async def sync_commands(self, commands):
+        current = await self.call("getMyCommands")
+        button = await self.call("getChatMenuButton")
+        if current != commands:
+            await self.call("setMyCommands", commands=commands)
+        if button.get("type") == "default":
+            await self.call("setChatMenuButton", menu_button={"type": "commands"})
 
     async def output(self, method, **data):
         async with self.lock:
@@ -213,6 +225,13 @@ class Telegram(BotAPI):
             data.pop("reply_parameters", None)
         if pieces:
             return sent["message_id"]
+
+    async def clear_buttons(self, message_id):
+        try:
+            await self.output("editMessageReplyMarkup", message_id=message_id, reply_markup=keyboard([]))
+        except ApiError as exc:
+            if not (exc.missing_message or exc.missing_topic or exc.unchanged):
+                raise
 
     async def panel(self, topic, text, rows, message_id=None):
         pieces = format_parts(text)

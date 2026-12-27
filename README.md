@@ -65,6 +65,12 @@ Look for `active (running)` and a **Codex · Controls and limits** topic in Tele
 
 ## Controls
 
+Tap **Menu** next to Telegram’s message field to see commands with short descriptions in the selected language. The relay registers them only in the owner’s private chat. A custom Web App button stays in place. You can also type the commands directly.
+
+- `/menu` opens the dashboard here. `/home` opens **Codex · Controls and limits** or gives you a link to it from another topic.
+- On a new installation the relay creates the controls topic at startup, after sign-in if TOTP is enabled. If you delete it, only `/home` creates it again with a fresh dashboard. Restarting the service and checking quota leave it deleted. The old Telegram messages stay deleted. You can still check `/limits` in General.
+- Use `/dialogs` to open a saved conversation. Tap **＋** to create its Telegram topic. The relay also creates a missing conversation topic the next time it forwards a message there. From a conversation topic, use `/new` to start another chat in the same project.
+
 After you choose a language, `/start` opens the dashboard. Use `/language` or **Settings** → **Language** to switch between English and Russian. The choice is saved for this bot and owner across service restarts. Older installations without a saved choice inherit the language of the controls panel. Your messages and Codex output keep their original language.
 
 | Telegram button | What happens |
@@ -80,7 +86,11 @@ After you choose a language, `/start` opens the dashboard. Use `/language` or **
 | **Limits** · **Settings** | Check remaining capacity and reset times. Toggle **Answers and progress**, **My messages** or **Limit changes**. |
 | **Mute** · **Unmute** | Pause or resume delivery for a single topic. |
 
-Typing creates a draft for ten minutes. Tap **Steer now**, **Add to queue** or **Cancel**. Steering changes the current task and may interrupt a response in progress. Queued messages wait for the current response to finish and start the next turn in the same chat. A connected editor receives events automatically. An idle chat may take a few seconds to pick up the queue.
+**By default, plain text in a chat topic goes directly to the queue.** An idle editor can start work within seconds. The bot handles messages that start with `/` locally. Even unknown commands with arguments stay out of the queue. To send an absolute path, put words before it, for example “Check /srv/project”.
+
+While the message is waiting, **Cancel** removes just that message. During an active task, **Send now** steers that task with the queued text. This may interrupt the current response. The buttons expire after ten minutes, on lock or on service restart. Once the editor picks up the message, cancellation is unavailable. It never stops a running task.
+
+To review text first, enable **Settings** → **Confirm sending**. The choice survives restarts. In this mode the bot shows a ten-minute draft with **Add to queue**, **Cancel** and, during an active task, **Steer now**. Answers to questions and new chat launches always require confirmation.
 
 **My messages** is off by default. When enabled, new prompts and accepted corrections from VS Code appear silently under **You** across all projects with forwarding enabled. **Answers and progress** and **Mute** apply. Messages submitted through Telegram do not echo back. Use **History** to view earlier text. File attachments and editor context are excluded. Automatic redaction can miss sensitive information.
 
@@ -88,7 +98,9 @@ The relay checks quota every minute. The first change creates one card showing a
 
 If VS Code has just started, open any Codex conversation in the matching project. The relay confirms that a message has been queued and updates the same card with the editor connection result. It waits up to ten minutes for the editor to become available. Every five seconds it checks that the same messages are still queued. A queue change, ambiguous window or unconfirmed resume stops the retry. It never submits the prompt again.
 
-Long options appear in full in the question. Select the numbered button and confirm your reply. Markdown tables use [native Telegram tables](https://core.telegram.org/bots/api#inputrichblocktable). Oversized tables and tables that Telegram rejects are shown as a list of rows.
+Long options appear in full in the question. Select a numbered button or tap **Write a reply** and send your text in the same topic within ten minutes. Typing a reply does not pause a running task. If it finishes before you confirm and nobody has answered or started a new turn, review the question and your reply. Tap **Add to queue** to send them together once as the next message. Nothing is queued automatically.
+
+Markdown tables use [native Telegram tables](https://core.telegram.org/bots/api#inputrichblocktable). Oversized tables and tables that Telegram rejects are shown as a list of rows.
 
 The relay sends one notification when it detects context compaction in a connected editor. It checks every two seconds, so very short events can finish between checks. **Answers and progress** and **Mute** apply to these notices. After a bridge update, run **Developer: Reload Window** in VS Code.
 
@@ -163,7 +175,7 @@ Reload the VS Code window after updating the bridge. To disable the relay, run `
 journalctl --user -u vscodex-telegram-relay.service -n 40 --no-pager
 ```
 
-If the buttons beneath your message are missing, send `/draft` in the same topic to show the latest active draft without submitting it. Drafts expire after ten minutes or on restart. If the network drops a response, the relay retries the preview once. Both copies share one single-use key.
+If the buttons beneath your message are missing, check **Queue** and **History** before resending. With confirmation enabled, send `/draft` in the same topic to show the latest active draft without submitting it. Drafts expire on restart.
 
 ### Tests
 

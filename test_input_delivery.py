@@ -52,6 +52,7 @@ class DraftRecovery(unittest.IsolatedAsyncioTestCase):
         self.store = Store(":memory:")
         self.addCleanup(self.store.db.close)
         self.store.put("language", "en")
+        self.store.put("confirm_send", True)
         self.store.remember("A", "test", 0)
         self.store.db.execute("UPDATE dialogs SET topic=9")
         self.store.remember("B", "other", 0)

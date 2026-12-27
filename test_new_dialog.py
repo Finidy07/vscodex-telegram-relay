@@ -64,6 +64,19 @@ class NewDialog(unittest.IsolatedAsyncioTestCase):
         await self.reply()
         return self.choose("Создать и запустить")
 
+    async def test_unaddressed_input_and_expired_invitation_cannot_start_work(self):
+        await self.tap("new")
+        await self.tap(self.choose("Model A"))
+        await self.tap(self.choose("Высокий"))
+        ref = message(10, self.b.new_prompts[10].mid, 42)
+        body = dict(message(10, 20, 123), text="Тест")
+        await self.b.handle({"message": body})
+        self.assertIn("не отправлен", self.tg.send.await_args.args[1])
+        self.b.clear_pending()
+        await self.b.handle({"message": dict(body, reply_to_message=ref)})
+        self.assertIn("не отправлен", self.tg.send.await_args.args[1])
+        self.b.codex.enqueue.assert_not_awaited()
+
     async def test_confirmation_and_idempotency(self):
         run = await self.prepare()
         self.rpc.assert_awaited_once_with(WINDOW, {"op":"models","threadId":"X"})

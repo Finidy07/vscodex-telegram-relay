@@ -198,6 +198,64 @@ requires_openai_auth = false
         self.assertEqual(deltas[-1]["turnId"], first["turnId"])
         self.assertIn(f"after_{len(self.requests)}.", "".join(p["delta"] for p in deltas))
 
+    async def test_direct_queue_cancel_and_steer_on_open_stream(self):
+        import bot
+        import i18n
+        from storage import Store
+
+        self.addCleanup(bot.Bot.select_language, i18n.language())
+        self.enterContext(patch("codex_link.STATE", self.sock.parent.parent))
+        self.streaming = True
+        tid = self.thread
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        store.remember(tid, "Project", bot.now())
+        store.db.execute("UPDATE dialogs SET topic=14")
+        tg = AsyncMock()
+        tg.owner, tg.bot_id = 123, 42
+        client = bot.Bot(tg, self.observer, store)
+
+        def message(mid, sender):
+            return {"date": bot.now(), "message_thread_id": 14, "message_id": mid,
+                    "chat": {"type": "private", "id": tg.owner}, "from": {"id": sender}}
+
+        async def submit(mid, text):
+            tg.send.reset_mock()
+            tg.send.return_value = tg.panel.return_value = mid + 1
+            await client.handle({"message": dict(message(mid, tg.owner), text=text)})
+            queued, = await self.owner.queued(tid)
+            self.assertEqual(queued["input"][0]["text"], text)
+            tg.send.assert_awaited_once()
+            actions = {key.partition(":")[0]: key for row in tg.send.await_args.args[2] for _, key in row}
+
+            async def tap(op):
+                query = {"id": str(tg.call.await_count), "data": actions[op],
+                         "from": {"id": tg.owner}, "message": message(mid + 1, tg.bot_id)}
+                await client.handle({"callback_query": query})
+            return tap
+
+        await self.owner._call("turn/start", threadId=tid, input=[dict(type="text", text="first_mock")])
+        first = (await self.wait_for_editor(tid, "item/agentMessage/delta", 1))[0]
+        old = await submit(80, "withdraw_mock")
+        await old("withdraw")
+        self.assertEqual(await self.owner.queued(tid), [])
+        current = await submit(82, "steer_mock")
+        await old("withdraw")
+        await old("promote")
+        queued, = await self.owner.queued(tid)
+        self.assertEqual(queued["input"][0]["text"], "steer_mock")
+        await current("promote")
+        await current("promote")
+        self.assertEqual(await self.owner.queued(tid), [])
+        self.release.set()
+        await self.wait_for_editor(tid, "turn/completed", 1)
+        live = await self.check_editor_messages(tid, ["first_mock", "steer_mock"])
+        self.assertEqual([p["turnId"] for p in live], [first["turnId"]] * 2)
+        self.assertEqual(len(self.owner.events(tid, "turn/started")), 1)
+        self.assertEqual(await self.observer.queued(tid), [])
+        self.assertIn(b"steer_mock", self.requests[-1])
+        self.assertNotIn(b"withdraw_mock", b"".join(self.requests))
+
     async def test_editor_messages_during_stream_without_telegram_echo(self):
         import bot
         import i18n

@@ -16,6 +16,7 @@ class ButtonGuide(unittest.IsolatedAsyncioTestCase):
     async def test_control_labels_in_both_guides(self):
         self.addCleanup(bot.Bot.select_language, i18n.language())
         store = Store(":memory:")
+        store.put("confirm_send", True)
         self.addCleanup(store.db.close)
         store.remember("A", "Example", bot.now())
         store.db.execute("UPDATE dialogs SET topic=2")

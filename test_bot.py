@@ -76,6 +76,7 @@ class Control(unittest.IsolatedAsyncioTestCase):
                              "message":msg(topic=topic,user=42),"data":data}})
 
     async def test_steer_not_queue(self):
+        self.store.put("confirm_send", True)
         binding = ("sock","tid1")
         with patch("bot.active_sessions",AsyncMock(return_value={"A":binding})), \
                 patch("bot.live_action",AsyncMock(return_value="stale")) as live:
@@ -89,6 +90,7 @@ class Control(unittest.IsolatedAsyncioTestCase):
             self.ob.enqueue.assert_not_awaited()
 
     async def test_queue_requires_click_and_scoped(self):
+        self.store.put("confirm_send", True)
         with patch("bot.active_sessions",AsyncMock(return_value={})), \
                 patch("bot.ensure_loaded",AsyncMock(return_value="resumed")) as load:
             await self.bot.handle({"message":msg(topic=10)})

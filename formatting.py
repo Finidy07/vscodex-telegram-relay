@@ -1,4 +1,4 @@
-"""Small Markdown subset for Telegram. All entity spans are disjoint."""
+"""Small Markdown subset for Telegram. A link can also have a bold label."""
 from bisect import bisect_right
 from itertools import accumulate
 import re
@@ -10,7 +10,7 @@ _INLINE = re.compile(
     r"\\(?P<escape>[\\*#>`\[+\-])"
     r"|`(?P<code>[^`\n]+)`"
     r"|\*\*(?P<bold>(?:\\.|[^\\*\n]|\*(?!\*))+)\*\*"
-    r"|\[(?P<label>[^\[\]\n]+)\]\((?P<url>[^()\n]+)\)"
+    r"|\[(?P<label>[^\[\]\n]+)\]\((?P<url>(?:[^()\n]|\([^()\n]*\))+)\)"
 )
 _FENCE = re.compile(r"(?m)^ {0,3}`{3}[ \t]*([\w#+.-]{0,32})[ \t]*\r?$")
 _CELL_MARKER = re.compile(r"\\.|`[^`\r\n]*`|\|")
@@ -34,21 +34,31 @@ def _url_ok(url):
 
 
 def _inline(line, style):
-    start = 0
+    start, plain = 0, []
     for match in _INLINE.finditer(line):
-        yield line[start:match.start()], style
+        plain.append(line[start:match.start()])
         start = match.end()
         if match["escape"]:
-            yield match["escape"], style
-        elif match["code"]:
+            plain.append(match["escape"])
+            continue
+        yield "".join(plain), style
+        plain.clear()
+        if match["code"]:
             yield match["code"], {"type": "code"}
         elif match["bold"]:
-            yield re.sub(r"\\([\\*#>`\[+\-])", r"\1", match["bold"]), {"type": "bold"}
+            # Parse links inside emphasis too. The bold pattern excludes a
+            # nested delimiter, and link labels cannot contain another link.
+            yield from _inline(match["bold"], {"type": "bold"})
         elif match["label"].strip() and _url_ok(match["url"]):
-            yield match["label"], {"type": "text_link", "url": match["url"]}
+            for label, emphasis in _inline(match["label"], style):
+                if label:
+                    # Code and links cannot overlap. Keep the label clickable.
+                    kind = "bold_link" if emphasis.get("type") == "bold" else "text_link"
+                    yield label, {"type": kind, "url": match["url"]}
         else:
             yield match[0], style
-    yield line[start:], style
+    plain.append(line[start:])
+    yield "".join(plain), style
 
 
 def _row(line):
@@ -123,7 +133,9 @@ def _rich_text(text):
             continue
         if not style:
             parts.append(part)
-        elif style["type"] == "text_link":
+        elif style["type"] in ("text_link", "bold_link"):
+            if style["type"] == "bold_link":
+                part = {"type": "bold", "text": part}
             parts.append({"type": "url", "url": style["url"], "text": part})
         else:
             parts.append(dict(style, text=part))
@@ -182,10 +194,13 @@ def _segments(text):
         elif kind == "pre":
             yield body, style
         elif kind == "blockquote":
-            # A quote spans the whole line. Don't interleave it with inline code.
-            quote = _inline(body, {})
-            yield "".join(t + (" (" + e["url"] + ")" if "url" in e else "")
-                          for t, e in quote), style
+            # Telegram cannot nest text_link inside a blockquote entity.
+            quote = list(_inline(body, {}))
+            if any("url" in e for _, e in quote):
+                yield "│ ", {}
+                yield from quote
+            else:
+                yield "".join(t for t, _ in quote), style
         else:
             yield from _inline(body, {"type": "bold"} if kind == "heading" else {})
 
@@ -199,7 +214,11 @@ def format_parts(text: str, limit: int = 3800) -> list[tuple[str, list[dict]]]:
     for piece, style in _segments(text):
         pieces.append(piece)
         if style and piece.strip():
-            spans.append((pos, pos + len(piece.rstrip()), style))
+            end = pos + len(piece.rstrip())
+            if style["type"] == "bold_link":
+                spans.append((pos, end, {"type": "text_link", "url": style["url"]}))
+                style = {"type": "bold"}
+            spans.append((pos, end, style))
         pos += len(piece)
     text = "".join(pieces)
     units = list(accumulate((1 + (ord(c) > 0xffff) for c in text), initial=0))
@@ -213,16 +232,19 @@ def format_parts(text: str, limit: int = 3800) -> list[tuple[str, list[dict]]]:
             if split >= 0:
                 end = split + 1
         entities = []
-        while index < len(spans) and spans[index][0] < end:
-            a, b, style = spans[index]
+        # A long label can have two coincident spans. Clip both in this
+        # chunk and advance past them only once the label is complete.
+        cursor = index
+        while cursor < len(spans) and spans[cursor][0] < end:
+            a, b, style = spans[cursor]
             a = max(a, start)
             piece = text[a:min(b, end)].rstrip()
             if piece:
                 entities.append(dict(style, offset=units[a] - units[start],
                                      length=units[a + len(piece)] - units[a]))
-            if b > end:
-                break
-            index += 1
+            cursor += 1
+            if b <= end:
+                index = cursor
         if text[start:end].strip():
             parts.append((text[start:end], entities))
         start = end

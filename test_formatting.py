@@ -49,6 +49,47 @@ class FormattingTest(unittest.TestCase):
             self.assertEqual(self.checked(source, source), [], url)
         self.assertEqual(self.checked("[🌐](http://example.org)", "🌐"), [("text_link", "🌐")])
 
+    def test_bold_links_in_both_markdown_orders(self):
+        url = "https://example.org/wiki/Topic_(test)?q=a%20b#part"
+        for source in (f"**[Сайт 🌕]({url})**", f"[**Сайт 🌕**]({url})", f"# [Сайт 🌕]({url})"):
+            with self.subTest(source=source):
+                (text, entities), = format_parts(source)
+                self.assertEqual(text, "Сайт 🌕")
+                self.assertEqual(entities, [
+                    dict(type="text_link", url=url, offset=0, length=7),
+                    dict(type="bold", offset=0, length=7)])
+        text, entities = format_parts(f"**См. [тут]({url}) и [там](https://other.org)**.")[0]
+        self.assertEqual(text, "См. тут и там.")
+        self.assertEqual([(e["url"], text[e["offset"]:e["offset"] + e["length"]]) for e in entities
+                          if e["type"] == "text_link"], [(url, "тут"), ("https://other.org", "там")])
+
+    def test_link_in_quote_and_literal_link_examples(self):
+        link = "[Сайт](https://example.org)"
+        self.assertEqual(self.checked("> " + link, "│ Сайт"), [("text_link", "Сайт")])
+        self.assertEqual(self.checked("`" + link + "`", link), [("code", link)])
+        self.assertEqual(self.checked("**`" + link + "`**", link), [("code", link)])
+        self.assertEqual(self.checked("**" + literal(link) + "**", link), [("bold", link)])
+        for target in ("tg://user?id=1", "javascript:test", "https://user@example.com", "file:///tmp/x"):
+            source = f"[link]({target})"
+            self.assertEqual(self.checked("**" + source + "**", source), [("bold", source)])
+
+    def test_split_bold_link_keeps_both_spans_and_entity_limit(self):
+        url = "https://example.org"
+        label = "🌐тест" * 100
+        parts = format_parts(f"**[{label}]({url})**", 17)
+        self.assertEqual("".join(t for t, _ in parts), label)
+        for text, entities in parts:
+            length = len(text.encode("utf-16-le")) // 2
+            self.assertLessEqual(length, 17)
+            self.assertEqual(entities, [dict(type="text_link", url=url, offset=0, length=length),
+                                        dict(type="bold", offset=0, length=length)])
+        parts = format_parts("`a` " + f"**[🌐]({url})** " * 120)
+        self.assertEqual("".join(t for t, _ in parts), "a " + "🌐 " * 120)
+        for text, entities in parts:
+            self.assertLessEqual(len(entities), 100)
+            for kind in ("bold", "text_link"):
+                self.assertEqual(sum(e["type"] == kind for e in entities), text.count("🌐"))
+
     def test_pre_split(self):
         code = 'print("**💡**")\n# comment\n' * 500
         source = "```python\n" + code + "\n```"

@@ -1,4 +1,4 @@
-"""Telegram table delivery with a local transport stub."""
+"""Telegram link and table delivery with a local transport stub."""
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -9,6 +9,38 @@ TABLE = ("**Проверка**\n> Заголовок\n\n"
          "| Риск | Приоритет |\n|---|---|\n"
          "| Все устройства получают доступ | 🔴 Высокий |\n"
          "| Длинная строка с \x60/lock\x60 | 🟠 Средний |")
+
+
+class LinkDelivery(unittest.IsolatedAsyncioTestCase):
+    url = "https://github.com/settings/connections/applications/178c6fc778ccc68e1d6a"
+    label = "GitHub CLI — управление доступом"
+
+    def check_link(self, data, prefix, label, suffix):
+        self.assertEqual(data["text"], prefix + label + suffix)
+        links = [e for e in data["entities"] if e["type"] == "text_link"]
+        expected = dict(type="text_link", url=self.url,
+                        offset=len(prefix.encode("utf-16-le")) // 2,
+                        length=len(label.encode("utf-16-le")) // 2)
+        self.assertEqual(links, [expected])
+
+    async def test_bold_link_in_list(self):
+        tg = Telegram(None, 123)
+        tg.output = AsyncMock(return_value={"message_id": 41})
+        await tg.send(9, f"🔗 Доступ\n- **[{self.label}]({self.url})** — приложение")
+        tg.output.assert_awaited_once()
+        self.assertEqual(tg.output.await_args.args[0], "sendMessage")
+        self.check_link(tg.output.await_args.kwargs, "🔗 Доступ\n• ", self.label, " — приложение")
+
+    async def test_bold_link_in_table_survives_text_fallback(self):
+        tg = Telegram(None, 123)
+        tg.output = AsyncMock(side_effect=[ApiError({"error_code": 400}), {"message_id": 42}])
+        label = "🔗 " + self.label
+        await tg.send(9, f"| Ссылка |\n|---|\n| **[{label}]({self.url})** |")
+        rich, fallback = tg.output.await_args_list
+        self.assertEqual((rich.args[0], fallback.args[0]), ("sendRichMessage", "sendMessage"))
+        cell = rich.kwargs["rich_message"]["blocks"][0]["cells"][1][0]
+        self.assertEqual(cell["text"], dict(type="url", url=self.url, text=dict(type="bold", text=label)))
+        self.check_link(fallback.kwargs, "Ссылка\n• ", label, "")
 
 
 class TableDelivery(unittest.IsolatedAsyncioTestCase):

@@ -148,7 +148,7 @@ class Bot:
         self.home = self.s.get("control")
         if self.session and not self.session.remaining():
             try:
-                await self.tg.send(self.home, self.lock_prompt(), quiet=True)
+                await self.show_lock(self.home)
             except (ApiError, OSError):
                 logging.warning("Could not send the lock prompt")
             logging.info("Telegram ready. Authenticator code required.")
@@ -498,6 +498,25 @@ class Bot:
         return tr("🔒 Доступ закрыт. Отправьте 6 цифр из приложения-аутентификатора или /unlock и код.",
                   "🔒 Locked. Send the six digits from your authenticator app or /unlock followed by the code.")
 
+    async def show_lock(self, topic, rejected=False):
+        # One prompt per owner, shared across topics and service restarts.
+        text = self.lock_prompt()
+        if rejected:
+            text += "\n\n" + tr(
+                "Код не принят. Дождитесь нового кода. После пяти ошибок вход закрыт на 5 минут.",
+                "Code rejected. Wait for a new code. Five failed attempts pause sign-in for 5 minutes.")
+        mid = await self.tg.panel(topic, text, [], self.s.get("lock_prompt"))
+        self.s.put("lock_prompt", mid)
+
+    async def remove_auth_message(self, mid):
+        if not mid:
+            return False
+        try:
+            return await self.tg.call("deleteMessage", message_id=mid)
+        except (ApiError, OSError):
+            logging.warning("Could not remove an authenticator message")
+            return False
+
     def clear_pending(self):
         self.drafts.clear()
         self.new_prompts.clear()
@@ -511,19 +530,18 @@ class Bot:
         if accepted:
             # Drop expired drafts and automatic queue retries before yielding to a worker.
             self.clear_pending()
-        if msg.get("message_id"):
-            try:
-                await self.tg.call("deleteMessage", message_id=msg["message_id"])
-            except (ApiError, OSError):
-                logging.warning("Could not remove the authenticator message")
+        # An old prompt may be outside Telegram's deletion window. Always try the code.
+        prompt = self.s.get("lock_prompt") if accepted else None
+        _, removed = await asyncio.gather(self.remove_auth_message(msg.get("message_id")),
+                                          self.remove_auth_message(prompt))
+        if removed:
+            self.s.put("lock_prompt", None)
         if already_open:
             await self.tg.send(topic, tr("Доступ уже открыт. Закрыть — /lock.",
                                          "Already unlocked. Send /lock to lock now."))
             return
         if not accepted:
-            await self.tg.send(topic, tr(
-                "Код не принят. Дождитесь нового кода. После пяти ошибок вход закрыт на 5 минут.",
-                "Code rejected. Wait for a new code. Five failed attempts pause sign-in for 5 minutes."))
+            await self.show_lock(topic, rejected=True)
             return
         await self.session.run(self.welcome, topic)
 
@@ -552,12 +570,14 @@ class Bot:
         if command == "/lock":
             self.session.lock()
             self.clear_pending()
-            await self.tg.send(topic, self.lock_prompt())
+            await self.show_lock(topic)
             return
         if command == "/unlock" or (not self.session.remaining() and re.fullmatch(r"[0-9]{6}", text)):
             code = text.split(maxsplit=1)[-1]
             if re.fullmatch(r"[0-9]{6}", code):
                 await self.unlock(topic, msg, code)
+            elif not self.session.remaining():
+                await self.show_lock(topic)
             else:
                 await self.tg.send(topic, tr("Отправьте /unlock и 6 цифр.", "Send /unlock and six digits."))
             return
@@ -566,7 +586,7 @@ class Bot:
                 await self.tg.call("answerCallbackQuery", callback_query_id=query["id"],
                                    text=self.lock_prompt(), show_alert=True)
             elif text:
-                await self.tg.send(topic, self.lock_prompt())
+                await self.show_lock(topic)
             return
         await self.session.run(self.dispatch, query, msg, topic)
 

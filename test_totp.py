@@ -95,7 +95,7 @@ class Access(unittest.IsolatedAsyncioTestCase):
 
     async def test_locked_startup_private_only_and_callback_barrier(self):
         await self.client.setup()
-        self.assertIn("Locked", self.tg.send.await_args.args[1])
+        self.assertIn("Locked", self.tg.panel.await_args.args[1])
         for extra in ({"from": {"id": 5}}, {"chat": {"type": "group", "id": 123}},
                       {"forward_origin": {"type": "user"}}, {"via_bot": {"id": 42}}):
             await self.client.handle(self.message("/unlock 287082", **extra))
@@ -110,7 +110,37 @@ class Access(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get("language"), "en")
         self.assertFalse(self.editor.mock_calls)
         self.assertNotIn("private title", str(self.tg.mock_calls))
-        self.tg.panel.assert_not_awaited()
+        for call in self.tg.panel.await_args_list[1:]:
+            self.assertEqual(call.args[3], 456)
+
+    async def test_one_prompt_across_topics_and_restart_then_remove_both_messages(self):
+        await self.client.setup()
+        self.tg.panel.assert_awaited_once_with(7, self.client.lock_prompt(), [], None)
+        await self.client.handle(self.message("/lock"))
+        await self.client.handle(self.message("/unlock"))
+        await self.client.handle(self.message("123456"))
+        self.assertIn("Code rejected", self.tg.panel.await_args.args[1])
+        self.tg.call.assert_awaited_once_with("deleteMessage", message_id=5)
+        self.tg.call.reset_mock()
+        restarted = bot.Bot(self.tg, self.editor, self.store, totp.Session(self.store, 12))
+        await restarted.setup()
+        for call in self.tg.panel.await_args_list[1:]:
+            self.assertEqual(call.args[3], 456)
+        self.tg.call.return_value = True
+        await restarted.handle(self.message("/unlock 287082", message_id=6))
+        self.assertCountEqual([c.kwargs["message_id"] for c in self.tg.call.await_args_list], [6, 456])
+        self.assertIsNone(self.store.get("lock_prompt"))
+        await restarted.handle(self.message("/lock"))
+        self.assertIsNone(self.tg.panel.await_args.args[3])
+
+    async def test_old_prompt_does_not_prevent_code_deletion_or_login(self):
+        await self.client.setup()
+        self.tg.call.side_effect = [True, OSError()]
+        with self.assertLogs(level="WARNING"):
+            await self.client.handle(self.message("287082"))
+        self.assertEqual(self.tg.call.await_args_list[0].kwargs["message_id"], 5)
+        self.assertTrue(self.session.remaining())
+        self.assertEqual(self.store.get("lock_prompt"), 456)
 
     async def test_unlock_expiry_and_replay(self):
         await self.client.handle(self.message("/unlock 287082"))

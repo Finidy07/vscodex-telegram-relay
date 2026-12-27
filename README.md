@@ -110,7 +110,7 @@ systemctl --user start vscodex-telegram-relay.service
 ```
 
 1. Scan the QR code in your authenticator app. The wizard generates it offline with the bundled [Nayuki QR Code generator 1.8.0](https://github.com/nayuki/QR-Code-generator/blob/v1.8.0/python/qrcodegen.py) (MIT). No extra packages are required. If the terminal is too narrow, enter the setup key manually (TOTP, SHA-1, six digits, 30 seconds). Keep the QR code and key private. The key is stored in `~/.config/vscodex-telegram-relay/totp.secret` (`0600`).
-2. Confirm the first code in the terminal. Each code works once. Wait for a **fresh code**, then send `/unlock 123456` with that code or just the six digits in the paired owner’s private chat with the bot. The bot tries to delete the message. Five failed attempts block sign-in for five minutes.
+2. Confirm the first code in the terminal. Each code works once. Wait for a **fresh code**, then send `/unlock 123456` with that code or just the six digits in the paired owner’s private chat with the bot. The bot reuses a single lock prompt. It tries to delete every sign-in code and removes the prompt after a successful sign-in when Telegram permits. Five failed attempts block sign-in for five minutes.
 3. Send `/lock` to lock immediately. The relay also locks on expiry or service restart. Locking pauses controls and notifications. Active tasks continue in VS Code. Pending updates may arrive after the next unlock.
 
 **Unlocking applies to every device signed in to the paired Telegram account.** Anyone with an active Telegram session can use the relay until it locks. Messages already in Telegram remain visible.

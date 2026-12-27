@@ -3,6 +3,7 @@
 .env.*
 .token
 *.token
+totp.secret
 config.toml
 *.pem
 *.key

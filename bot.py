@@ -4,6 +4,7 @@ import asyncio
 import fcntl
 import logging
 import os
+import re
 import secrets
 import signal
 import sys
@@ -21,6 +22,7 @@ from questions import Inbox
 from ui import HOME, PANEL, CONTROLS
 from telegram_api import Telegram, ApiError, authorized
 import settings
+import totp
 
 
 LIFETIME = 600
@@ -32,8 +34,10 @@ def now():
 
 
 class Bot:
-    def __init__(self, tg, codex, store):
+    def __init__(self, tg, codex, store, session=None):
         self.tg, self.codex, self.s = tg, codex, store
+        self.session = session
+        self.ready = False
         self.select_language(store.get("language", "ru"))
         self.drafts = {}
         self.new_prompts = {}
@@ -142,6 +146,13 @@ class Bot:
 
     async def setup(self):
         self.home = self.s.get("control")
+        if self.session and not self.session.remaining():
+            try:
+                await self.tg.send(self.home, self.lock_prompt(), quiet=True)
+            except (ApiError, OSError):
+                logging.warning("Could not send the lock prompt")
+            logging.info("Telegram ready. Authenticator code required.")
+            return
         if not self.home:
             self.home = await self.tg.topic(self.control_title())
             self.s.put("control", self.home)
@@ -153,6 +164,7 @@ class Bot:
         elif self.s.get("panel_language") != i18n.language():
             await self.panel(self.home, ui.dashboard(self.s, await active_sessions()), HOME)
             self.s.put("panel_language", i18n.language())
+        self.ready = True
         logging.info("Telegram ready. Private topics enabled. Observer online.")
 
     def index(self, data):
@@ -271,7 +283,10 @@ class Bot:
     async def periodic(self, op, seconds):
         while True:
             try:
-                await op()
+                if not self.session:
+                    await op()
+                elif self.ready:
+                    await self.session.run(op)
             except Exception as e:
                 if self.codex.reader.done() or self.codex.proc.returncode is not None:
                     raise RuntimeError("Observer closed") from None
@@ -477,12 +492,86 @@ class Bot:
                     result = tr("Нет подтверждения доставки. Проверьте диалог в VS Code перед повтором.", "Delivery unconfirmed. Check the chat in VS Code before retrying.")
                 await self.tg.send(topic, result, [[(tr("☰ Управление", "☰ Controls"), "controls")]], True)
 
+    @staticmethod
+    def lock_prompt():
+        return tr("🔒 Доступ закрыт. Отправьте 6 цифр из приложения-аутентификатора или /unlock и код.",
+                  "🔒 Locked. Send the six digits from your authenticator app or /unlock followed by the code.")
+
+    def clear_pending(self):
+        self.drafts.clear()
+        self.new_prompts.clear()
+        self.pending_loads.clear()
+        self.inbox.cards.clear()
+        self.inbox.typing.clear()
+
+    async def unlock(self, topic, msg, code):
+        already_open = bool(self.session.remaining())
+        accepted = not already_open and self.session.verify(code, msg["date"])
+        if accepted:
+            # Drop expired drafts and automatic queue retries before yielding to a worker.
+            self.clear_pending()
+        if msg.get("message_id"):
+            try:
+                await self.tg.call("deleteMessage", message_id=msg["message_id"])
+            except (ApiError, OSError):
+                logging.warning("Could not remove the authenticator message")
+        if already_open:
+            await self.tg.send(topic, tr("Доступ уже открыт. Закрыть — /lock.",
+                                         "Already unlocked. Send /lock to lock now."))
+            return
+        if not accepted:
+            await self.tg.send(topic, tr(
+                "Код не принят. Дождитесь нового кода. После пяти ошибок вход закрыт на 5 минут.",
+                "Code rejected. Wait for a new code. Five failed attempts pause sign-in for 5 minutes."))
+            return
+        await self.session.run(self.welcome, topic)
+
+    async def welcome(self, topic):
+        if not self.ready:
+            await self.setup()
+        hours = self.session.hours
+        await self.tg.send(topic, tr(f"🔓 Доступ открыт на {hours} ч. Закрыть сейчас — /lock.",
+                                    f"🔓 Access granted for {hours} h. Lock now with /lock."), HOME)
+
     async def handle(self, update):
         if not authorized(update, self.tg.owner, self.tg.bot_id):
             return
         query = update.get("callback_query")
         msg = query["message"] if query else update["message"]
         topic = msg.get("message_thread_id")
+        text = "" if query else (msg.get("text") or "").strip()
+        command = text.split(maxsplit=1)[0].split("@")[0] if text else ""
+        if not self.session:
+            if command in ("/unlock", "/lock"):
+                await self.tg.send(topic, tr("TOTP отключён. Включите его в WSL.",
+                                             "TOTP is off. Enable it in WSL."))
+                return
+            return await self.dispatch(query, msg, topic)
+
+        if command == "/lock":
+            self.session.lock()
+            self.clear_pending()
+            await self.tg.send(topic, self.lock_prompt())
+            return
+        if command == "/unlock" or (not self.session.remaining() and re.fullmatch(r"[0-9]{6}", text)):
+            code = text.split(maxsplit=1)[-1]
+            if re.fullmatch(r"[0-9]{6}", code):
+                await self.unlock(topic, msg, code)
+            else:
+                await self.tg.send(topic, tr("Отправьте /unlock и 6 цифр.", "Send /unlock and six digits."))
+            return
+        if not self.session.remaining():
+            if query:
+                await self.tg.call("answerCallbackQuery", callback_query_id=query["id"],
+                                   text=self.lock_prompt(), show_alert=True)
+            elif text:
+                await self.tg.send(topic, self.lock_prompt())
+            return
+        await self.session.run(self.dispatch, query, msg, topic)
+
+    async def dispatch(self, query, msg, topic):
+        if self.session and not self.ready:
+            await self.setup()
         async with self.topic_lock:
             row = self.s.find(topic=topic) if topic else None
             if row and (query or msg.get("text")):
@@ -531,15 +620,17 @@ class Bot:
 
 async def main():
     os.umask(0o077)
-    config = settings.load()
-    limits.DISPLAY_TZ = settings.ZoneInfo(config.timezone)
     settings.private_dir(STATE)
     instance = (STATE / "bot.lock").open("a")
     fcntl.flock(instance, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    config = settings.load()
+    limits.DISPLAY_TZ = settings.ZoneInfo(config.timezone)
     tg = Telegram(settings.validate_token(settings.private_read(settings.TOKEN)), config.owner_id)
     await tg.check(expected_id=config.bot_id)
     observer = Observer()
-    bot = Bot(tg, observer, Store(config.database, config.max_topics))
+    store = Store(config.database, config.max_topics)
+    session = totp.Session(store, config.totp_hours) if config.totp_enabled else None
+    bot = Bot(tg, observer, store, session)
     quit_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):

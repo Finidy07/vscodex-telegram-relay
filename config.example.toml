@@ -4,3 +4,6 @@ owner_id = 0
 bot_id = 0
 max_topics = 10
 timezone = "UTC"
+# Use configure.py --totp enable to enroll a key stored outside this file.
+totp_enabled = false
+totp_hours = 12

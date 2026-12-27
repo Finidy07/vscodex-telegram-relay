@@ -1,5 +1,6 @@
 """Private per-user configuration. This module never reads secrets at import time."""
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,7 @@ APP = "vscodex-telegram-relay"
 CONFIG = Path.home() / ".config" / APP
 STATE = Path.home() / ".local/state" / APP
 TOKEN = CONFIG / "bot.token"
+TOTP_SECRET = CONFIG / "totp.secret"
 CONFIG_FILE = CONFIG / "config.toml"
 
 
@@ -57,12 +59,18 @@ class Settings:
     bot_id: int
     max_topics: int = 10
     timezone: str = "UTC"
+    totp_enabled: bool = False
+    totp_hours: int = 12
 
     def __post_init__(self):
         if any(type(n) is not int or not 0 < n < 2**53 for n in (self.owner_id, self.bot_id)):
             raise SetupError("owner_id and bot_id must be positive Telegram IDs.")
         if type(self.max_topics) is not int or not 1 <= self.max_topics <= 50:
             raise SetupError("max_topics must be an integer from 1 to 50.")
+        if type(self.totp_enabled) is not bool:
+            raise SetupError("totp_enabled must be true or false.")
+        if type(self.totp_hours) is not int or not 1 <= self.totp_hours <= 168:
+            raise SetupError("totp_hours must be an integer from 1 to 168.")
         try:
             ZoneInfo(self.timezone)
         except (ValueError, TypeError, ZoneInfoNotFoundError):
@@ -71,6 +79,14 @@ class Settings:
     @property
     def database(self):
         return STATE / f"relay-{self.bot_id}-{self.owner_id}.sqlite"
+
+
+def save(config):
+    private_dir(CONFIG)
+    private_write(CONFIG_FILE,
+        f"owner_id = {config.owner_id}\nbot_id = {config.bot_id}\n"
+        f"max_topics = {config.max_topics}\ntimezone = {json.dumps(config.timezone)}\n"
+        f"totp_enabled = {json.dumps(config.totp_enabled)}\ntotp_hours = {config.totp_hours}\n")
 
 
 def load():

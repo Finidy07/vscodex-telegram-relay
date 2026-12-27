@@ -166,5 +166,5 @@ class Installer(unittest.TestCase):
                 config.write_text("unchanged")
         self.assertEqual(config.read_text(), "unchanged")
         subprocess.run(["/usr/bin/python3","-B","-E","-s","-c",
-                        "import bot, configure, codex_link; codex_link.executable()"],
+                        "import bot, configure, codex_link; codex_link.executable(); configure.render_qr('test')"],
                        cwd=dest, env=env, check=True)

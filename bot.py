@@ -66,6 +66,7 @@ class Bot:
         self.drafts = {}
         self.tickets = {}
         self.new_prompts = {}
+        self.presets = {}
         self.topic_lock = asyncio.Lock()
         self.control_lock = asyncio.Lock()
         self.commands_changed = asyncio.Event()
@@ -87,6 +88,7 @@ class Bot:
         self.s.unbind(tid, topic)
         self.inbox.forget(topic)
         self.new_prompts.pop(topic, None)
+        self.presets.pop(topic, None)
         self.drafts = {k: v for k, v in self.drafts.items() if v[1] != topic}
         self.tickets = {k: v for k, v in self.tickets.items() if v.topic != topic}
 
@@ -179,10 +181,15 @@ class Bot:
     def control_missing(self):
         return self.home is not None and self.s.get("control_missing") == self.home
 
+    def unlinked_topic(self, topic):
+        return (type(topic) is int and topic > 1 and topic not in (self.home, self.s.get("control"))
+                and not self.s.get("old_control:" + str(topic)) and not self.s.find(topic=topic))
+
     def mark_missing(self, topic):
         # Keep the old ID so setup can distinguish deletion from a new install.
         if topic and topic == self.home:
             self.s.put("control_missing", topic)
+            self.s.put("old_control:" + str(topic), True)
             self.s.put("panel:" + str(topic), None)
             self.s.put("quota_card", {})
             if self.s.get("lock_topic", topic) == topic:
@@ -281,6 +288,10 @@ class Bot:
 
     async def scan(self, initial=False):
         stamp = now()
+        for forms in (self.presets, self.new_prompts):
+            for topic, form in list(forms.items()):
+                if form.expires <= stamp:
+                    forms.pop(topic, None)
         page = await self.codex.threads()
         if self.pages.get(0) != page.get("nextCursor"):
             self.pages.clear()
@@ -728,6 +739,8 @@ class Bot:
         elif op == "limits":
             snapshot = await self.quota()
             await self.panel(topic, snapshot, [[(tr("Обновить", "Refresh"), "limits"), (tr("‹ Главная", "‹ Home"), "menu")]], source)
+        elif op == "defaults":
+            await new_dialog.begin_preset(self, topic)
         elif op in ("settings", "relay", "alerts", "my_messages", "confirm_send"):
             if op == "my_messages":
                 self.s.put(op, 0 if self.s.get(op) else time.time_ns() // 1_000_000)
@@ -742,7 +755,7 @@ class Bot:
                 active = d["tid"] in await active_sessions()
                 target, mid = await self.post(d["tid"], *ui.controls(d, active, self.s.get("confirm_send", False)))
                 self.s.put("panel:" + str(target), mid)
-                if topic in (None, self.home, 1) or self.s.find(topic=topic):
+                if topic in (None, self.home, 1) or self.s.find(topic=topic) or self.unlinked_topic(topic):
                     await self.panel(topic, tr("**Тема открыта**\n\n", "**Topic opened**\n\n") + literal(ui.label(d)),
                                      [[(tr("Перейти в тему ↗", "Open topic ↗"), f"topic:{target}")]] + PANEL, source)
         elif row:
@@ -790,8 +803,8 @@ class Bot:
                 key = self.draft(topic, tid, "stop", binding)
                 await self.tg.send(topic, tr("Остановить текущую задачу в этом диалоге?", "Stop the current task in this chat?"),
                                    [[(tr("Да, остановить", "Yes, stop"), "stop:" + key), (tr("Отмена", "Cancel"), "cancel:" + key)]])
-            elif op == "new":
-                await new_dialog.begin(self, row)
+            elif op in ("new", "model"):
+                await new_dialog.begin(self, row, edit_model=op == "model")
             elif op == "pick":
                 await new_dialog.tap(self, row, data, source)
             elif op in ("promote", "withdraw"):
@@ -860,6 +873,7 @@ class Bot:
         self.drafts.clear()
         self.tickets.clear()
         self.new_prompts.clear()
+        self.presets.clear()
         self.pending_loads.clear()
         self.inbox.reset_session()
 
@@ -966,9 +980,12 @@ class Bot:
                 await self.tg.call("answerCallbackQuery", callback_query_id=query["id"])
             except ApiError:
                 return
-            if row and query.get("data", "").startswith("q:"):
+            if query.get("data", "").startswith("preset:"):
+                await new_dialog.preset_tap(self, topic, query["data"], msg["message_id"])
+            elif row and query.get("data", "").startswith("q:"):
                 await self.inbox.tap(row, query["data"], msg["message_id"])
-            elif row or topic in (None, self.home, 1):
+            elif (row or topic in (None, self.home, 1)
+                  or self.unlinked_topic(topic) and msg["message_id"] == self.s.get("panel:" + str(topic))):
                 await self.buttons(topic, row, query.get("data", ""), msg["message_id"])
         elif msg.get("rich_message") and not msg.get("text"):
             await self.tg.send(topic, tr("Сообщение не отправлено. Пришлите его обычным текстом без сложного оформления.",
@@ -983,7 +1000,17 @@ class Bot:
                 command = name
             if command == "/home":
                 return await self.open_home(topic)
-            if topic not in (None, self.home, 1) and not row:
+            reply = msg.get("reply_to_message") or {}
+            if (not command.startswith("/") and reply.get("from", {}).get("id") == self.tg.bot_id
+                    and self.s.was_form("preset", topic, reply.get("message_id"))):
+                await self.tg.send(topic, tr("Используйте кнопки выбора параметров. Текст не отправлен.",
+                                             "Use the selection buttons. Your text was not sent."), quiet=True)
+                return
+            if topic not in (None, self.home, 1) and not row and not command.startswith("/"):
+                if (self.unlinked_topic(topic) and command
+                        and len(command) <= 4096 and msg["date"] >= now() - LIFETIME
+                        and not (self.session and re.fullmatch(r"[0-9]{6}", command))):
+                    return await new_dialog.begin_preset(self, topic, command)
                 await self.tg.send(topic, tr("Эта тема не связана с диалогом. Откройте /home и выберите диалог. Сообщение не отправлено.",
                                              "No chat is linked to this topic. Choose a chat from /home. Message not sent."))
                 return
@@ -991,7 +1018,7 @@ class Bot:
                 await self.language_menu(topic)
             elif command in ("/dialogs", "/active", "/limits", "/settings"):
                 await self.buttons(topic, row, "dialogs:0" if command == "/dialogs" else command[1:])
-            elif command in ("/new", "/history", "/draft"):
+            elif command in ("/new", "/model", "/history", "/draft"):
                 if not row:
                     await self.tg.send(topic, tr("Откройте тему нужного диалога и повторите команду там.",
                                                  "Open a chat topic and repeat the command there."), PANEL, True)

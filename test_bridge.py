@@ -58,7 +58,7 @@ class ProtocolTests(unittest.TestCase):
         self.b.observe(json.dumps({"id": "editor", "result": {"thread": {"id": "thread2",
                             "turns": [{"id": "turn3", "status": "inProgress"}]}}}))
         self.assertEqual(self.b.request({"op": "list"}),
-                         {"active": {"thread1": "turn2", "thread2": "turn3"}, "known": []})
+                         {"active": {"thread1": "turn2", "thread2": "turn3"}, "known": [], "canSetModel": True})
         for msg in (STEER, STOP, {**STOP, "threadId": "thread2", "turnId": "turn2"}):
             self.assertEqual(self.b.request(msg), {"ok": False, "error": "stale"})
         self.b.observe(json.dumps(event("completed", turn="turn2")))
@@ -316,6 +316,45 @@ class ResumeTests(unittest.TestCase):
                 result, calls = self.dialog({"op": "resume", "threadId": self.tid}, self.read, reply)
                 self.assertEqual(result, {"ok": True, "status": "resumed"})
                 self.assertEqual(calls, [self.read_call, self.resume_call])
+
+    def test_set_model_changes_only_future_model_and_effort(self):
+        params = {"threadId": self.tid, "model": "sample", "effort": "medium"}
+        for status in ("idle", "active"):
+            before = {"thread": {**self.thread, "status": {"type": status}}}
+            after = {"thread": {**before["thread"], "model": "sample", "reasoningEffort": "medium"}}
+            result, calls = self.dialog({"op": "set_model", **params}, before, PAGE, {}, after,
+                                        previous_cwd=self.cwd)
+            self.assertEqual(result, {"ok": True})
+            self.assertEqual(calls, [self.read_call, ("model/list", {"limit": 25, "includeHidden": False,
+                                                                    "cursor": None}),
+                                     ("thread/settings/update", params), self.read_call])
+
+    def test_set_model_requires_loaded_known_chat_and_catalog_pair(self):
+        req = {"op": "set_model", "threadId": self.tid, "model": "sample", "effort": "high"}
+        for extra in ({"cwd": str(self.cwd)}, {"approvalPolicy": "never"}, {"text": "task"},
+                      {"turnId": "active"}, {"effort": []}, {"model": " "}):
+            self.assertEqual(self.dialog({**req, **extra}, previous_cwd=self.cwd),
+                             ({"ok": False, "error": "rejected"}, []))
+        self.assertEqual(self.dialog(req), ({"ok": False, "error": "stale"}, []))
+        for change in ({"status": {"type": "notLoaded"}}, {"parentThreadId": self.other},
+                       {"archived": True}, {"canAcceptDirectInput": False}, {"cwd": str(self.other_cwd)}):
+            result, calls = self.dialog(req, {"thread": {**self.loaded["thread"], **change}},
+                                        previous_cwd=self.cwd)
+            self.assertFalse(result["ok"])
+            self.assertEqual(calls, [self.read_call])
+        for change in ({"model": "unknown"}, {"effort": "low"}):
+            result, calls = self.dialog({**req, **change}, self.loaded, PAGE, previous_cwd=self.cwd)
+            self.assertEqual(result["error"], "unavailable")
+            self.assertEqual([method for method, _ in calls], ["thread/read", "model/list"])
+
+    def test_set_model_never_replays_update_on_timeout_or_mismatch(self):
+        req = {"op": "set_model", "threadId": self.tid, "model": "sample", "effort": "medium"}
+        timeout = MODULE["RpcFailure"]("timeout")
+        for error, replies in (("timeout", [timeout]), ("timeout", [{}, timeout]),
+                               ("rejected", [{"unexpected": True}]), ("mismatch", [{}, self.loaded])):
+            result, calls = self.dialog(req, self.loaded, PAGE, *replies, previous_cwd=self.cwd)
+            self.assertEqual(result["error"], error)
+            self.assertEqual([method for method, _ in calls].count("thread/settings/update"), 1)
 
     def test_invalid_requests_rejected_before_read(self):
         for op in ("locate", "resume"):
@@ -643,7 +682,7 @@ class AdapterTests(unittest.TestCase):
             for p, mask in ((path, 0o600), (path.parent, 0o700), (self.root, 0o700)):
                 self.assertEqual(p.stat().st_mode & 0o777, mask)
             echo(json.dumps(event()).encode() + b"\n")
-            self.assertEqual(rpc({"op": "list"}), {"active": {"thread1": "turn1"}, "known": []})
+            self.assertEqual(rpc({"op": "list"}), {"active": {"thread1": "turn1"}, "known": [], "canSetModel": True})
             self.assertEqual(rpc(STEER), {"ok": True})
             self.assertEqual(rpc(STOP), {"ok": True})
             echo(b'{"id":"extension-request:42","result":{}}\r\n')
@@ -653,7 +692,7 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(rpc(STOP)["error"], "stale")
             echo(json.dumps({"method": "thread/started", "params": {"thread": {
                 "id": "thread1", "cwd": CWD}}}).encode() + b"\n")
-            self.assertEqual(rpc({"op": "list"}), {"active": {}, "known": ["thread1"]})
+            self.assertEqual(rpc({"op": "list"}), {"active": {}, "known": ["thread1"], "canSetModel": True})
             self.assertEqual(rpc(MODELS), {"ok": True, "models": [CATALOG]})
             self.assertEqual(rpc({**NEW, "effort": "low"}), {"ok": False, "error": "unavailable"})
             self.assertEqual(rpc(NEW), {"ok": True, "threadId": "new-dialog"})

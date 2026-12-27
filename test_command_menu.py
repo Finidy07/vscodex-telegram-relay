@@ -18,7 +18,7 @@ class CommandMenu(unittest.IsolatedAsyncioTestCase):
         self.scope = {"type": "chat", "chat_id": 42}
 
     def test_commands_follow_language_and_authentication(self):
-        names = "menu home dialogs new active limits history draft settings language".split()
+        names = "menu home dialogs new model active limits history draft settings language".split()
         for language in ("ru", "en"):
             i18n.set_language(language)
             commands = ui.bot_commands(True)
@@ -102,7 +102,9 @@ class CommandRouting(unittest.IsolatedAsyncioTestCase):
             await self.dispatch("/new")
             begin.assert_awaited_once()
             self.assertEqual(begin.await_args.args[1]["tid"], "A")
-            for command in ("/new", "/history", "/draft"):
+            await self.dispatch("/model")
+            self.assertTrue(begin.await_args.kwargs["edit_model"])
+            for command in ("/new", "/model", "/history", "/draft"):
                 await self.dispatch(command, topic=1)
                 self.assertIn("Open a chat topic", self.tg.send.await_args.args[1])
         self.client.compose.assert_not_awaited()

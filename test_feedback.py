@@ -83,10 +83,10 @@ class Feedback(unittest.IsolatedAsyncioTestCase):
         for topic, body, expected in ((9, {"voice": {}}, "Attachment not sent"),
                                       (111, {"text":"test"}, "No chat is linked"),
                                       (7, {"text":"test"}, "Message not sent")):
-            msg = {"date":1, "message_id":21, "message_thread_id":topic, "from":{"id":123},
+            msg = {"date":bot.now(), "message_id":21, "message_thread_id":topic, "from":{"id":123},
                    "chat":{"id":123, "type":"private"}, **body}
             await self.client.handle({"message":msg})
-            reply = self.tg.panel if topic == 7 else self.tg.send
+            reply = self.tg.panel if topic in (7, 111) else self.tg.send
             self.assertIn(expected, reply.await_args.args[1])
         self.assertFalse(self.client.drafts)
         self.editor.enqueue.assert_not_awaited()

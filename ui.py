@@ -27,6 +27,7 @@ def bot_commands(totp_enabled):
         ("home", tr("Открыть или создать тему управления", "Open or recreate the controls topic")),
         ("dialogs", tr("Открыть список диалогов", "Browse chats")),
         ("new", tr("Новый диалог в текущем проекте", "Start a new chat in this project")),
+        ("model", tr("Выбрать модель и силу размышления", "Change the model and effort for this chat")),
         ("active", tr("Показать активные задачи", "Show active tasks")),
         ("limits", tr("Показать остаток лимитов и время сброса", "Check remaining quota and reset times")),
         ("history", tr("История текущего диалога", "Show recent messages in this chat")),
@@ -100,6 +101,7 @@ def settings(s):
             [[(flag("relay") + tr(" Ответы и ход работы", " Answers and progress"), "relay")],
              [(flag("my_messages", False) + tr(" Мои сообщения", " My messages"), "my_messages")],
              [(flag("confirm_send", False) + tr(" Подтверждать отправку", " Confirm sending"), "confirm_send")],
+             [(tr("＋ Новые диалоги", "＋ New chats"), "defaults")],
              [(flag("alerts") + tr(" Изменения лимитов", " Limit changes"), "alerts")],
              [(tr("🌐 Язык", "🌐 Language"), "language")],
              [(tr("‹ Главная", "‹ Home"), "menu")]])
@@ -129,7 +131,8 @@ def controls(row, active, confirm_send=False):
                   "VS Code project. Loading the chat starts processing any messages already in the queue.")
     mute = tr("🔔 Включить", "🔔 Unmute") if row["muted"] else tr("🔕 Тишина", "🔕 Mute")
     rows = [[(tr("История", "History"), "history"), (tr("Очередь", "Queue"), "queue")],
-            [(tr("＋ Новый диалог", "＋ New chat"), "new"), (mute, "mute")]]
+            [(tr("＋ Новый диалог", "＋ New chat"), "new"), (mute, "mute")],
+            [(tr("Модель и уровень", "Model and effort"), "model")]]
     if active:
         rows.append([(tr("Остановить задачу", "Stop task"), "stop")])
     else:

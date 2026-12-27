@@ -318,7 +318,7 @@ class Bridge:
     def request(self, req):
         if req == {"op": "list"}:
             with self.state:
-                result = {"active": self.active.copy(), "known": list(self.known)}
+                result = {"active": self.active.copy(), "known": list(self.known), "canSetModel": True}
                 if self.compactions:
                     result["compactions"] = {tid: item.copy() for (tid, _), item in self.compactions.items()}
                 return result
@@ -361,15 +361,15 @@ class Bridge:
                 return {"ok": True, "models": self.catalog(time.monotonic() + TIMEOUT)}
             except RpcFailure as exc:
                 return failure(str(exc))
-        if not isinstance(req, dict) or req.get("op") not in ("steer", "stop", "new"):
+        if not isinstance(req, dict) or req.get("op") not in ("steer", "stop", "new", "set_model"):
             return failure("rejected")
         op = req["op"]
         keys = {"op", "threadId"}
-        if op == "new":
+        if op in ("new", "set_model"):
             keys.update(("model", "effort"))
         else:
             keys.add("turnId")
-        if op != "stop":
+        if op not in ("stop", "set_model"):
             keys.add("text")
         if set(req) != keys or not all(isinstance(s, str) and s.strip() for s in req.values()):
             return failure("rejected")
@@ -381,6 +381,13 @@ class Bridge:
                 return self.new_thread(thread, req["text"], req["model"], req["effort"],
                                        time.monotonic() + NEW_TIMEOUT)
             end = time.monotonic() + TIMEOUT
+            if op == "set_model":
+                if not self.loading.acquire(blocking=False):
+                    return failure("busy")
+                try:
+                    return self.set_model(thread, req["model"], req["effort"], end)
+                finally:
+                    self.loading.release()
             if op == "steer":
                 result = self._rpc("turn/steer", {"threadId": thread, "expectedTurnId": turn,
                                    "clientUserMessageId": "relay-" + str(uuid.uuid4()),
@@ -516,6 +523,30 @@ class Bridge:
         with self.state:
             self.remember(thread)
         return {"ok": True, "status": "resumed"}
+
+    def set_model(self, tid, model, effort, end):
+        # Only the owning process can configure future turns in an already loaded chat.
+        with self.state:
+            cwd = self.known.get(tid)
+        if not cwd:
+            return failure("stale")
+        read = {"threadId": tid, "includeTurns": False}
+        before = self._rpc("thread/read", read, end).get("thread")
+        if self.check_project(before, tid) not in ("idle", "active"):
+            return failure("stale")
+        if not any(row["model"] == model and effort in row["efforts"] for row in self.catalog(end)):
+            return failure("unavailable")
+        with self.state:
+            if self.known.get(tid) != cwd:
+                return failure("stale")
+        settings = {"threadId": tid, "model": model, "effort": effort}
+        if self._rpc("thread/settings/update", settings, end) != {}:
+            return failure("rejected")
+        after = self._rpc("thread/read", read, end).get("thread")
+        if (self.check_project(after, tid) not in ("idle", "active") or after["cwd"] != cwd
+                or after.get("model") != model or after.get("reasoningEffort") != effort):
+            return failure("mismatch")
+        return {"ok": True}
 
     def new_thread(self, source, text, model, effort, end):
         with self.state:

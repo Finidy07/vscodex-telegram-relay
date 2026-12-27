@@ -101,6 +101,10 @@ class Observer:
     async def quota(self):
         return await self._call("account/rateLimits/read")
 
+    async def model_settings(self, thread):
+        data = (await self._call("thread/read", threadId=thread, includeTurns=False))["thread"]
+        return data.get("model"), data.get("reasoningEffort")
+
     async def queued(self, thread):
         return (await self._call("thread/queue/list", threadId=thread))["data"]
 
@@ -199,6 +203,61 @@ async def project_window(thread):
         except (OSError, ValueError):
             continue
     return matches[0] if len(matches) == 1 else None
+
+
+async def project_sources(observer) -> dict[str, tuple[str, Path]]:
+    """Map each open project to a recent source chat in one unambiguous editor."""
+    async def known(path):
+        try:
+            ids = (await request(path, {"op": "list"})).get("known")
+            return ids if isinstance(ids, list) else []
+        except (OSError, ValueError, AttributeError):
+            return []
+
+    paths = list((STATE / "bridge").glob("*.sock"))
+    owners = {}
+    for path, ids in zip(paths, await asyncio.gather(*(known(p) for p in paths))):
+        for tid in ids:
+            if isinstance(tid, str) and 0 < len(tid) <= 256:
+                if owners.setdefault(tid, path) != path:
+                    owners[tid] = None
+    if not owners:
+        return {}
+
+    async def metadata(tid):
+        try:
+            async with asyncio.timeout(2):
+                result = await observer._call("thread/read", threadId=tid, includeTurns=False)
+            thread = result.get("thread")
+            if isinstance(thread, dict) and thread.get("id") == tid:
+                return thread
+        except (Rejected, OSError, ValueError, AttributeError):
+            pass
+
+    # The first page is ordered by activity. An older open chat can be off that page.
+    recent = (await observer.threads())["data"]
+    indexed = {r["id"] for r in recent if isinstance(r, dict) and isinstance(r.get("id"), str)}
+    missing = [tid for tid in reversed(owners) if tid not in indexed][:8]
+    older = await asyncio.gather(*(metadata(tid) for tid in missing))
+    sources = {}
+    for thread in [*recent, *older]:
+        if not isinstance(thread, dict):
+            continue
+        tid, cwd, path = thread.get("id"), thread.get("cwd"), thread.get("path")
+        # thread/read can still resolve an archived chat without an archived flag.
+        if (not isinstance(tid, str) or tid not in owners or thread.get("source") != "vscode"
+                or thread.get("parentThreadId") or thread.get("archived")
+                or isinstance(path, str) and "archived_sessions" in Path(path).parts
+                or thread.get("ephemeral") is not False or thread.get("canAcceptDirectInput") is False
+                or not isinstance(cwd, str) or not os.path.isabs(cwd) or "\0" in cwd
+                or os.path.normpath(cwd) != cwd):
+            continue
+        window = owners[tid]
+        if cwd not in sources:
+            sources[cwd] = (tid, window)
+        elif sources[cwd][1] != window:
+            sources[cwd] = (tid, None)
+    return {cwd: source for cwd, source in sources.items() if source[1] is not None}
 
 
 async def ensure_loaded(tid):

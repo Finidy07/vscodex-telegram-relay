@@ -32,7 +32,7 @@ The second command should print `active`. The tested combination is Python 3.12 
 
 1. Open the verified [@BotFather](https://t.me/BotFather) in Telegram. Send [`/newbot`](https://core.telegram.org/bots/tutorial), choose a display name and an available username ending in `bot`.
 2. Keep the token private. The setup wizard accepts it through a hidden terminal prompt. Never put it in a command, a Git file or a message to the new bot.
-3. In BotFather open `/mybots`, select your bot and enable [Topics in Private Chats](https://core.telegram.org/bots/features#topics-in-private-chats) in its settings. The relay creates the topics. Users do not need permission to create their own.
+3. In BotFather open `/mybots`, select your bot and enable [Topics in Private Chats](https://core.telegram.org/bots/features#topics-in-private-chats) in its settings. To start new chats from **All**, allow users to create topics. The relay can create topics for existing chats on its own.
 4. Open your new bot's **private chat** and tap **Start**. Keep the chat open for pairing.
 
 An existing bot can continue sending outbound notifications elsewhere. Use a dedicated bot if another client reads its updates. The relay requires a single [`getUpdates` consumer](https://core.telegram.org/bots/api#getupdates) and refuses an active webhook. It never removes webhooks.
@@ -69,7 +69,7 @@ Tap **Menu** next to Telegram’s message field to see commands with short descr
 
 - `/menu` opens the dashboard here. `/home` opens **Codex · Controls and limits** or gives you a link to it from another topic.
 - On a new installation the relay creates the controls topic at startup, after sign-in if TOTP is enabled. If you delete it, only `/home` creates it again with a fresh dashboard. Restarting the service and checking quota leave it deleted. The old Telegram messages stay deleted. You can still check `/limits` in General.
-- Use `/dialogs` to open a saved conversation. Tap **＋** to create its Telegram topic. The relay also creates a missing conversation topic the next time it forwards a message there. From a conversation topic, use `/new` to start another chat in the same project.
+- Use `/dialogs` to open a saved conversation. Tap **＋** to create its Telegram topic. The relay also creates a missing conversation topic the next time it forwards a message there.
 
 After you choose a language, `/start` opens the dashboard. Use `/language` or **Settings** → **Language** to switch between English and Russian. The choice is saved for this bot and owner across service restarts. Older installations without a saved choice inherit the language of the controls panel. Your messages and Codex output keep their original language.
 
@@ -86,7 +86,7 @@ After you choose a language, `/start` opens the dashboard. Use `/language` or **
 | **Limits** · **Settings** | Check remaining capacity and reset times. Toggle **Answers and progress**, **My messages** or **Limit changes**. |
 | **Mute** · **Unmute** | Pause or resume delivery for a single topic. |
 
-**By default, plain text in a chat topic goes directly to the queue.** An idle editor can start work within seconds. The bot handles messages that start with `/` locally. Even unknown commands with arguments stay out of the queue. To send an absolute path, put words before it, for example “Check /srv/project”.
+**By default, plain text in a topic linked to a chat goes directly to the queue.** An idle editor can start work within seconds. The bot handles messages that start with `/` locally. Even unknown commands with arguments stay out of the queue. To send an absolute path, put words before it, for example “Check /srv/project”.
 
 While the message is waiting, **Cancel** removes just that message. During an active task, **Send now** steers that task with the queued text. This may interrupt the current response. The buttons expire after ten minutes, on lock or on service restart. Once the editor picks up the message, cancellation is unavailable. It never stops a running task.
 
@@ -102,7 +102,19 @@ Long options appear in full in the question. Select a numbered button or tap **W
 
 Markdown tables use [native Telegram tables](https://core.telegram.org/bots/api#inputrichblocktable). Oversized tables and tables that Telegram rejects are shown as a list of rows.
 
-The relay sends one notification when it detects context compaction in a connected editor. It checks every two seconds, so very short events can finish between checks. **Answers and progress** and **Mute** apply to these notices. After a bridge update, run **Developer: Reload Window** in VS Code.
+The relay sends one notification when it detects context compaction in a connected editor. It checks every two seconds, so very short events can finish between checks. **Answers and progress** and **Mute** apply to these notices.
+
+### Start a chat from All
+
+1. Open a chat in a local VS Code folder. If only one folder is available, the relay suggests it and the defaults from the editor’s model catalog. The first confirmed launch saves the folder. If that folder is unavailable or open in multiple windows, the relay asks you to choose a project.
+2. To change the default folder or save a model and reasoning effort, open **Settings** → **New chats** in Telegram. Choose the settings and tap **Save**. Use **Clear defaults** to remove the preset.
+3. Send your first message from **All**. When Telegram creates a new private topic, the bot keeps the text as a draft for up to ten minutes. Review the settings or change them for this chat only. Even with saved defaults, you must tap **Create and start**.
+
+The relay sends your first message once and uses the same topic for replies. If the editor supplies a chat title, the topic follows it. The editor may leave the chat unnamed. In a linked topic, `/new` starts a separate chat in the same project.
+
+### Change the model in an existing chat
+
+After updating the bridge, run **Developer: Reload Window** once in VS Code. In a linked topic, send `/model` or tap **Controls** → **Model and effort**. Choose a model and reasoning effort, then tap **Apply**. The change applies to future turns, including messages still in the queue. A reply already in progress continues with its original settings.
 
 ## Configuration
 

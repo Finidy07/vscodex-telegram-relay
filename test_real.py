@@ -429,6 +429,81 @@ requires_openai_auth = false
         await self.wait_for_editor(result["threadId"], "turn/completed", 1)
         await self.check_editor_messages(result["threadId"], ["selection_mock"], relay_start=0)
 
+    async def test_first_message_in_unbound_topic_keeps_reply_and_editor_title(self):
+        import bot
+        import i18n
+        from storage import Store
+
+        self.addCleanup(bot.Bot.select_language, i18n.language())
+        self.enterContext(patch("codex_link.STATE", self.sock.parent.parent))
+        self.streaming = True
+        self.release.set()
+        await self.owner._call("turn/start", threadId=self.thread, input=[dict(type="text", text="seed")])
+        await self.wait_for_editor(self.thread, "turn/completed", 1)
+        await self.check_editor_messages(self.thread, ["seed"])
+        catalog = await request(self.sock, {"op": "models", "threadId": self.thread})
+        model = next(m["model"] for m in catalog["models"] if "high" in m["efforts"])
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        store.put("topic_preset", dict(cwd=str(Path.home()), model=model, effort="high"))
+        store.put("my_messages", 1)
+        tg = AsyncMock(owner=123, bot_id=42)
+        tg.panel.return_value, tg.send.return_value = 81, 82
+        client = bot.Bot(tg, self.observer, store)
+        client.home = 7
+        await client.scan(initial=True)
+
+        msg = {"date": bot.now(), "chat": {"type": "private", "id": 123}, "message_thread_id": 88}
+        await client.handle({"message": {**msg, "from": {"id": 123}, "message_id": 80, "text": "first_topic"}})
+        run, = [key for row in tg.panel.await_args.args[2] for _, key in row
+                if key.startswith("preset:") and ":run:" in key]
+        self.assertEqual(len(self.requests), 1)
+        await client.handle({"callback_query": {"id": "q", "from": {"id": 123}, "data": run,
+                             "message": {**msg, "from": {"id": 42}, "message_id": 81}}})
+        tid = store.find(topic=88)["tid"]
+        self.assertNotEqual(tid, self.thread)
+        await self.wait_for_editor(tid, "turn/completed", 1)
+        await self.check_editor_messages(tid, ["first_topic"], relay_start=0)
+        await client.scan()
+        await self.owner._call("thread/name/set", threadId=tid, name="Editor title")
+        async with asyncio.timeout(5):
+            while not store.dialog(tid)["title"].endswith("Editor title"):
+                await asyncio.sleep(.025)
+                await client.scan()
+        await client.refresh_names()
+        tg.rename.assert_awaited_with(88, Path.home().name + " · Editor title")
+        tg.topic.assert_not_awaited()
+        tg.send.assert_awaited_once()
+        self.assertEqual(tg.send.await_args.args[0], 88)
+        self.assertIn("after_2.", tg.send.await_args.args[1])
+        self.assertNotIn("first_topic", tg.send.await_args.args[1])
+
+    async def test_set_model_applies_to_next_queued_turn(self):
+        self.streaming = True
+        tid = self.thread
+        self.assertIs((await request(self.sock, {"op": "list"}))["canSetModel"], True)
+        catalog = await request(self.sock, {"op": "models", "threadId": tid})
+        model, effort = next((m["model"], level) for m in catalog["models"]
+                             if m["model"] != self.started["model"]
+                             for level in ("high", "medium", "low")
+                             if level in m["efforts"] and level != m["defaultEffort"])
+        await self.owner._call("turn/start", threadId=tid, input=[dict(type="text", text="before_change")])
+        first = (await self.wait_for_editor(tid, "item/agentMessage/delta", 1))[0]
+        submitted = await self.observer.enqueue(tid, "after_change")
+        result = await request(self.sock, {"op": "set_model", "threadId": tid,
+                                          "model": model, "effort": effort})
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual((await request(self.sock, {"op": "list"}))["active"][tid], first["turnId"])
+        self.assertEqual([q["id"] for q in await self.owner.queued(tid)], [submitted])
+        self.assertEqual(len(self.requests), 1)
+        self.release.set()
+        done = await self.wait_for_editor(tid, "turn/completed", 2)
+        self.assertEqual([p["turn"]["status"] for p in done], ["completed", "completed"])
+        await self.check_editor_messages(tid, ["before_change", "after_change"])
+        before, after = map(json.loads, self.requests)
+        self.assertEqual(before["model"], self.started["model"])
+        self.assertEqual((after["model"], after["reasoning"]["effort"]), (model, effort))
+
     async def test_ultra_from_telegram_to_provider(self):
         import bot
         from storage import Store
@@ -452,7 +527,7 @@ requires_openai_auth = false
 
         await client.buttons(14, row, "new")
         await tap(model["displayName"])
-        await tap("⚡ Ultra" + ("  ★" if model["defaultEffort"] == "ultra" else ""))
+        await tap("Ultra" + ("  ★" if model["defaultEffort"] == "ultra" else ""))
         tg.owner, tg.bot_id = 123, 42
         await client.handle({"message":{"message_thread_id":14, "date":bot.now(),
             "chat":{"type":"private","id":123},"from":{"id":123},"text":"ultra_mock",

@@ -1,0 +1,32 @@
+# Local authentication and settings
+.env
+.env.*
+.token
+*.token
+config.toml
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*
+auth.json
+secrets*
+# Runtime state and logs
+*.db
+*.db-*
+*.sqlite*
+*.sock
+*.lock
+*.log
+*.jsonl
+state/
+.codex/
+# Local tools and caches
+.vscode/
+.idea/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.DS_Store

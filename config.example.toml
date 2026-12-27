@@ -1,0 +1,6 @@
+# The pairing wizard writes the real values outside the checkout.
+# Zero is an invalid ID and prevents the relay from starting.
+owner_id = 0
+bot_id = 0
+max_topics = 10
+timezone = "UTC"

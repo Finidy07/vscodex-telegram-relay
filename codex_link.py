@@ -1,0 +1,199 @@
+"""Talk to Codex without taking ownership of VS Code's threads."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import uuid
+
+from settings import STATE, SetupError
+
+
+class Rejected(Exception):
+    pass
+
+
+def executable():
+    profile = os.environ.get("CODEX_HOME")
+    if profile and Path(profile).resolve() != (Path.home() / ".codex").resolve():
+        raise SetupError("This relay requires the default Codex profile in ~/.codex.")
+    root = Path.home() / ".vscode-server/extensions"
+    files = root.glob("openai.chatgpt-*-linux-x64/bin/linux-x86_64/codex")
+    candidates = [p for p in files if p.is_file() and os.access(p, os.X_OK)]
+    if not candidates:
+        raise SetupError("Install the Codex extension in VS Code on the WSL side first.")
+    return max(candidates, key=lambda p: tuple(map(int, re.findall(r"\d+", p.parents[2].name))))
+
+
+class Observer:
+    """No thread/start, resume, turn/start or agent requests from this client."""
+    def __init__(self, binary=None):
+        self.binary = binary or executable()
+        self.pending = {}
+        self.index = 0
+
+    async def open(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CODEX_", "TELEGRAM_"))}
+        self.proc = await asyncio.create_subprocess_exec(
+            self.binary, "-c", "check_for_update_on_startup=false", "app-server", "--stdio",
+            cwd=Path.home(), env=env, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            limit=64 * 1024 * 1024)
+        self.reader = asyncio.create_task(self._read())
+        await self._call("initialize", clientInfo={"name": "telegram_observer", "version": "1.0"},
+                         capabilities={"experimentalApi": True})
+        self.proc.stdin.write(b'{"method":"initialized"}\n')
+
+    async def close(self):
+        if not hasattr(self, "proc"):
+            return
+        self.proc.stdin.close()
+        if self.proc.returncode is None:
+            self.proc.terminate()
+        try:
+            await asyncio.wait_for(self.proc.wait(), 4)
+        except TimeoutError:
+            self.proc.kill()
+            await self.proc.wait()
+        await asyncio.gather(self.reader, return_exceptions=True)
+
+    async def _read(self):
+        try:
+            async for line in self.proc.stdout:
+                msg = json.loads(line)
+                if "method" in msg:
+                    # No tools or approvals are ever serviced by the observer.
+                    continue
+                reply = self.pending.get(msg.get("id"))
+                if reply and not reply.done():
+                    if "error" in msg:
+                        reply.set_exception(Rejected(msg["error"].get("code")))
+                    else:
+                        reply.set_result(msg["result"])
+        finally:
+            for reply in self.pending.values():
+                if not reply.done():
+                    reply.set_exception(ConnectionError())
+
+    async def _call(self, method, **params):
+        if self.reader.done():
+            raise ConnectionError()
+        self.index += 1
+        key = self.index
+        reply = self.pending[key] = asyncio.get_running_loop().create_future()
+        try:
+            self.proc.stdin.write(json.dumps(dict(id=key, method=method, params=params)).encode() + b"\n")
+            await self.proc.stdin.drain()
+            return await asyncio.wait_for(reply, 20)
+        finally:
+            self.pending.pop(key, None)
+
+    async def threads(self, cursor=None):
+        return await self._call("thread/list", limit=24, sortKey="updated_at", cursor=cursor,
+                                useStateDbOnly=True, sourceKinds=["vscode"], archived=False)
+
+    async def turns(self, thread, cursor=None):
+        return await self._call("thread/turns/list", threadId=thread, limit=3,
+                                sortDirection="desc", itemsView="full", cursor=cursor)
+
+    async def quota(self):
+        return await self._call("account/rateLimits/read")
+
+    async def queued(self, thread):
+        return (await self._call("thread/queue/list", threadId=thread))["data"]
+
+    async def enqueue(self, thread, text):
+        # The submission goes via stdio, never the process list or shell.
+        client_id = str(uuid.uuid4())
+        result = await self._call("thread/queue/add", threadId=thread,
+                                  input=[dict(type="text", text=text, text_elements=[])],
+                                  clientUserMessageId=client_id)
+        return result["queuedSubmission"]["id"]
+
+
+async def request(path, payload):
+    if path.stat().st_uid != os.getuid() or not stat.S_ISSOCK(path.stat().st_mode):
+        raise PermissionError()
+    async with asyncio.timeout({"list": 1, "new": 23, "resume": 23}.get(payload["op"], 8)):
+        reader, writer = await asyncio.open_unix_connection(str(path), limit=1024 * 1024)
+        try:
+            writer.write(json.dumps(payload, ensure_ascii=False).encode() + b"\n")
+            await writer.drain()
+            return json.loads(await reader.readline())
+        finally:
+            writer.close()
+
+
+async def active_sessions():
+    result = {}
+    async def check(path):
+        try:
+            active = (await request(path, {"op": "list"}))["active"]
+            for thread, turn in active.items():
+                result[thread] = (path, turn) if thread not in result else None
+        except (OSError, KeyError, ValueError, AttributeError):
+            pass
+    await asyncio.gather(*(check(s) for s in (STATE / "bridge").glob("*.sock")))
+    return {k: v for k, v in result.items() if v}
+
+
+async def live_action(binding, op, thread, text=None):
+    if op not in ("steer", "stop"):
+        raise ValueError()
+    if not binding or (await active_sessions()).get(thread) != binding:
+        return "stale"
+    path, turn = binding
+    msg = {"op": op, "threadId": thread, "turnId": turn}
+    if op == "steer":
+        msg["text"] = text
+    try:
+        result = await request(path, msg)
+        return "ok" if result.get("ok") is True else result.get("error", "rejected")
+    except (OSError, ValueError):
+        return "timeout"
+
+
+async def project_window(thread):
+    matches = []
+    for path in (STATE / "bridge").glob("*.sock"):
+        try:
+            if thread in (await request(path, {"op": "list"})).get("known", []):
+                matches.append(path)
+        except (OSError, ValueError):
+            continue
+    return matches[0] if len(matches) == 1 else None
+
+
+async def ensure_loaded(tid):
+    """Use only the editor for resume. Never replay a queue submission or start a second turn."""
+    async def locate(path):
+        try:
+            state = await request(path, {"op": "list"})
+            if tid in state["active"]:
+                return path, "active", True
+            result = await request(path, {"op": "locate", "threadId": tid})
+            if result.get("ok") is True and result.get("status") in ("idle", "active", "notLoaded"):
+                return path, result["status"], tid in state["known"]
+        except (OSError, KeyError, ValueError, TypeError, AttributeError):
+            pass
+        return None
+
+    paths = (STATE / "bridge").glob("*.sock")
+    matches = [r for r in await asyncio.gather(*(locate(p) for p in paths)) if r]
+    loaded = [r for r in matches if r[1] != "notLoaded"]
+    candidates = loaded or [r for r in matches if r[2]] or matches
+    if not candidates:
+        return "offline"
+    if len(candidates) != 1:
+        return "ambiguous"
+    path, status, _ = candidates[0]
+    if status != "notLoaded":
+        return status
+    try:
+        result = await request(path, {"op": "resume", "threadId": tid})
+        if result.get("ok") is True and result.get("status") in ("active", "idle", "resumed"):
+            return result["status"]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return "unconfirmed"

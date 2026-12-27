@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="226" viewBox="0 0 1000 226" role="img" aria-labelledby="title">
+  <title id="title">VS Codex Telegram Relay · VS Code ↔ Telegram</title>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".35">
+      <stop stop-color="#0e172c"/><stop offset="1" stop-color="#112e42"/>
+    </linearGradient>
+    <linearGradient id="ink">
+      <stop stop-color="#67e8ca"/><stop offset="1" stop-color="#76c9ff"/>
+    </linearGradient>
+    <pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="11" cy="11" r="1.1" fill="#9dd4ff" opacity=".16"/>
+    </pattern>
+  </defs>
+  <rect width="1000" height="226" rx="22" fill="url(#bg)"/>
+  <rect x="476" width="524" height="226" rx="22" fill="url(#grid)"/>
+  <g font-family="DejaVu Sans, sans-serif" font-weight="bold" letter-spacing="-2">
+    <text x="46" y="98" font-size="57" fill="#f3f8ff">VS Codex</text>
+    <text x="46" y="162" font-size="53" fill="url(#ink)">Telegram Relay</text>
+  </g>
+  <g stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M653 113H692C732 113 709 48 756 48H786M692 113H786M692 113C732 113 709 178 756 178H786" stroke="#52cbbf"/>
+    <path d="m766 41 7 7-7 7m-2 51-7 7 7 7m2 51 7 7-7 7" stroke="#ccfcf6"/>
+    <rect x="510" y="54" width="154" height="118" rx="16" stroke="#527b9a" fill="#0c1930"/>
+    <path d="M512 83H662" stroke="#35516c"/>
+    <path d="m539 107 18 17-18 17m32 0h32" stroke="#74e9cb" stroke-width="6"/>
+    <rect x="786" y="24" width="166" height="48" rx="14" stroke="#396979" fill="#103342"/>
+    <rect x="786" y="89" width="166" height="48" rx="14" stroke="#356689" fill="#10304a"/>
+    <rect x="786" y="154" width="166" height="48" rx="14" stroke="#53608e" fill="#212f50"/>
+    <path d="M830 43h93m-93 11h49" stroke-width="5" stroke="#72e8c9"/>
+    <path d="M830 108h56m-56 11h89" stroke-width="5" stroke="#78c9ff"/>
+    <path d="M830 173h82m-82 11h64" stroke-width="5" stroke="#beb6ff"/>
+  </g>
+  <g fill="#72e8c9"><circle cx="529" cy="69" r="4"/><circle cx="808" cy="48" r="7"/></g>
+  <g fill="#78c9ff"><circle cx="543" cy="69" r="4"/><circle cx="808" cy="113" r="7"/></g>
+  <g fill="#beb6ff"><circle cx="557" cy="69" r="4"/><circle cx="808" cy="178" r="7"/></g>
+</svg>

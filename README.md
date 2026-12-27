@@ -1,0 +1,134 @@
+![VS Codex Telegram Relay](docs/relay.svg)
+
+**English** · [Русский](README.ru.md)　 | 　[Install](#installation) · [Controls](#controls) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
+
+[![Tests](https://github.com/Haeniken/vscodex-telegram-relay/actions/workflows/tests.yml/badge.svg)](https://github.com/Haeniken/vscodex-telegram-relay/actions/workflows/tests.yml)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-326d98)
+![WSL 2](https://img.shields.io/badge/WSL_2-x86__64-147b74)
+
+Follow several Codex sessions from a private Telegram chat. Each VS Code conversation gets its own topic. Send a correction while Codex is working, queue the next task or answer a question from your phone.
+
+The relay runs inside WSL under your Linux account. It uses the Codex extension's bundled app server and Telegram long polling. No public endpoint, Python packages or separate model API key are required. The Telegram interface is in Russian. The [button guide](#controls) gives the English equivalents.
+
+> [!IMPORTANT]
+> The paired Telegram account can send instructions to the projects accessible through this VS Code profile. New public updates from top-level VS Code sessions across **all projects** are forwarded by default. Use a personal bot and a trusted account. Read [Privacy and retention](#privacy-and-retention) before starting the service.
+
+## Installation
+
+### 1. Prepare VS Code and WSL
+
+- Use [VS Code with WSL 2](https://code.visualstudio.com/docs/remote/wsl) on x86-64, a Linux home directory and [systemd enabled in WSL](https://learn.microsoft.com/en-us/windows/wsl/systemd). Ubuntu 24.04 includes a suitable system Python.
+- Open the project in a WSL window. Install the [Codex extension](https://marketplace.visualstudio.com/items?itemName=openai.chatgpt) on the **WSL side**, sign in and open a conversation. Use the default Codex profile (`~/.codex`) and stable VS Code extension directory.
+- Run the commands below inside WSL as the same Linux user as VS Code. Use `/usr/bin/python3` 3.11 or newer, Git, CA certificates and tzdata. Check the user service manager.
+
+```bash
+/usr/bin/python3 --version
+systemctl --user is-active default.target
+```
+
+The second command should print `active`. The tested combination is Python 3.12 and the extension's bundled Codex 0.177.4. The integration uses experimental app-server methods. A separate CLI on `PATH` does not replace the bundled binary.
+
+### 2. Create a Telegram bot
+
+1. Open the verified [@BotFather](https://t.me/BotFather) in Telegram. Send [`/newbot`](https://core.telegram.org/bots/tutorial), choose a display name and an available username ending in `bot`.
+2. Keep the token private. The setup wizard accepts it through a hidden terminal prompt. Never put it in a command, a Git file or a message to the new bot.
+3. In BotFather open `/mybots`, select your bot and enable [Topics in Private Chats](https://core.telegram.org/bots/features#topics-in-private-chats) in its settings. The relay creates the topics. Users do not need permission to create their own.
+4. Open your new bot's **private chat** and tap **Start**. Keep the chat open for pairing.
+
+An existing bot can continue sending outbound notifications elsewhere. Use a dedicated bot if another client reads its updates. The relay requires a single [`getUpdates` consumer](https://core.telegram.org/bots/api#getupdates) and refuses an active webhook. It never removes webhooks.
+
+### 3. Install and pair
+
+```bash
+cd ~
+git clone https://github.com/Haeniken/vscodex-telegram-relay.git
+cd vscodex-telegram-relay
+/usr/bin/python3 install.py
+/usr/bin/python3 configure.py
+```
+
+The installer prints a JSON setting for VS Code. Keep it for step 4. The wizard checks the token, private topics and webhook status. Send **the exact one-time `/start …` command** shown in the terminal to your bot within three minutes. Verify the bot username and numeric Telegram user ID in the terminal, then enter `y`. This discovers your ID without involving another bot.
+
+### 4. Connect the editor and start the relay
+
+In VS Code, run **Preferences: Open User Settings (JSON)**. Merge the `chatgpt.cliExecutable` entry printed by the installer, keeping the absolute Linux path. Save any previous value. When current tasks have finished, run **Developer: Reload Window** and open a Codex conversation in the project.
+
+[This development setting](https://developers.openai.com/codex/ide/settings) applies to the VS Code application profile. A Linux path can interfere with other remote hosts or local Windows sessions. Use a separate profile if you switch environments.
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now vscodex-telegram-relay.service
+systemctl --user status vscodex-telegram-relay.service --no-pager
+```
+
+Look for `active (running)` and a **Codex · Управление и лимиты** topic in Telegram. Send `/menu`, open **Диалоги**, select a conversation and tap **История**. This checks access to saved messages without starting a model turn. The service starts with your WSL user manager. Live controls require a running VS Code window.
+
+## Controls
+
+| Telegram button | What happens |
+| --- | --- |
+| **Диалоги** · **В работе** | Browse saved or currently active conversations. Each topic shows the dialog name above progress and answers. |
+| **Скорректировать сейчас** | Send your draft to the current turn. If that turn has changed, the correction is rejected. The first reply to a matched correction uses a regular notification. |
+| **В очередь** · **Очередь** | Queue the next message once or inspect pending messages. The relay attempts to load an unloaded conversation in a matching editor window. |
+| **Загрузить в Codex** | Resume a saved conversation in the same project. Pending tasks may start. No duplicate prompt is submitted. |
+| **Ответить** · **Свой ответ** | Answer questions using a suggested option or free text. Confirm before sending. Sensitive fields and command approvals stay in VS Code. |
+| **Новый диалог** | From a topic known to the editor, choose a model and reasoning effort. Ultra appears for supporting models. Use Telegram's Reply on the prompt, then **Создать и запустить**. New threads start read-only with approvals on request. |
+| **История** · **Остановить задачу** | Show up to three recent messages or confirm interruption of the current turn. |
+| **Лимиты** · **Настройки** · **Тишина** | Check remaining capacity and reset times, toggle forwarding and quota alerts or mute one topic. |
+
+Typing creates a draft for ten minutes. Sending requires a button press. Quotas are sampled every minute, with crossed percentage points grouped into one alert. Monitoring and history reads do not initiate model turns. Explicit tasks, accepted corrections and resumed queued work can consume quota.
+
+## Configuration
+
+The wizard writes `~/.config/vscodex-telegram-relay/config.toml`. See the [schema example](config.example.toml). The sample uses invalid zero IDs to prevent accidental routing.
+
+| Key | Value |
+| --- | --- |
+| `owner_id` | Positive Telegram user ID from pairing. The owner's private chat is the only destination. Group and channel IDs are rejected. |
+| `bot_id` | Numeric bot identity checked against `getMe`. The username and topic links are derived at startup. |
+| `max_topics` | 1–50 conversation topics, default 10. The control topic is separate. |
+| `timezone` | IANA time zone for quota displays, default `UTC`. |
+
+Restart the service after editing settings. To change the bot, owner or token, stop the service, run `/usr/bin/python3 configure.py` again from the checkout and start the service. Pairing preserves the topic limit and time zone.
+
+## Privacy and retention
+
+- The bot token lives in `~/.config/vscodex-telegram-relay/bot.token`. Configuration files are owner-only (`0600`) inside a private directory (`0700`). Use [BotFather](https://t.me/BotFather) to revoke an exposed token.
+- The relay forwards user-facing messages, plans and available summaries. It excludes raw reasoning and command logs. Automatic redaction can miss secrets in assistant output. Telegram messages can be copied or forwarded.
+- The first launch seeds the latest history without bulk export. SQLite under `~/.local/state/vscodex-telegram-relay/` stores routing, titles, delivery identifiers, hashes and quota snapshots per bot and owner. Drafts and question cards expire on restart. The editor bridge uses a private Unix socket.
+- **Rotation deletes the least recently active Telegram topic and all its messages** beyond the configured limit. Lowering the limit can trigger deletion. Codex history remains in WSL. Reopening a topic does not restore deleted Telegram messages.
+
+## Maintenance
+
+```bash
+cd ~/vscodex-telegram-relay
+git pull --ff-only
+/usr/bin/python3 install.py
+systemctl --user daemon-reload
+systemctl --user restart vscodex-telegram-relay.service
+```
+
+Reload the VS Code window after updating the bridge. To disable the relay, run `systemctl --user disable --now vscodex-telegram-relay.service`, restore the previous `chatgpt.cliExecutable` setting and reload the window. To uninstall, remove the user unit from `~/.config/systemd/user/` and the installed directory `~/.local/share/vscodex-telegram-relay/`, then run `systemctl --user daemon-reload`. Credentials and state are separate from the installation.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Missing bundled executable | Check `~/.vscode-server/extensions/openai.chatgpt-*/bin/linux-x86_64/codex` in the same distribution. |
+| No topics or HTTP 403 | Enable private topics, unblock the bot, send `/start` and check the pairing. |
+| HTTP 401 or 409 | Check the token or stop competing pollers. Check for a webhook before retrying. |
+| No live controls | Verify the printed executable path and reload VS Code. Open one conversation in the target project. If several windows match, select the intended conversation in the editor. |
+| Unconfirmed delivery | Inspect **История** and **Очередь** before resending. |
+
+```bash
+journalctl --user -u vscodex-telegram-relay.service -n 40 --no-pager
+```
+
+### Tests
+
+```bash
+/usr/bin/python3 -B -m unittest -v
+RUN_LOCAL_MOCK=1 /usr/bin/python3 -B -m unittest -v test_real
+```
+
+The optional integration suite runs the bundled app server with temporary profiles and a loopback provider. It needs no personal bot token or paid model requests.

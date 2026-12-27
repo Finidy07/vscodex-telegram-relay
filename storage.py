@@ -7,6 +7,7 @@ import sqlite3
 import time
 
 from i18n import tr
+from formatting import literal
 
 
 PAGE_SIZE = 10
@@ -53,10 +54,69 @@ def after_steer(turn, follow):
     return None
 
 
-def public_items(turn):
-    """Only public assistant messages, plans and optional user-visible summaries."""
+_INTERNAL = re.compile(
+    r"(?im)^\s*(?:# AGENTS\.md instructions\b|</?(?:environment_context|instructions|"
+    r"turn_aborted|skills_instructions|permissions instructions|collaboration_mode|"
+    r"subagent_notification|user_instructions|ide_context|app_context)\b)"
+    r"|</?send_user_message_question_reply\b")
+_PRIVATE_INPUT = re.compile(
+    r"(?im)^\s*(?:/unlock\b|/start\s+\S+|[0-9]{6}\s*$)|otpauth://"
+    r"|\b(?:пароль|секрет|токен|otp|totp|код входа)\s*[:=]\s*\S+")
+
+
+def user_text(item):
+    """Only visible, accepted text. Exclude IDE context, protocol envelopes and attachments."""
+    if item.get("type") == "steeringUserMessage":
+        if item.get("status") != "accepted" and item.get("steerAcknowledged") is not True:
+            return ""
+    elif item.get("type") != "userMessage":
+        return ""
+    parts = item.get("content") or item.get("input") or []
+    if not isinstance(parts, list):
+        return ""
+    plain = []
+    for part in parts:
+        if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
+            continue
+        text = part["text"].strip()
+        if text.startswith("# Context from my IDE"):
+            marker = re.search(r"(?m)^#{1,3} My request for Codex:[ \t]*", text)
+            if not marker:
+                continue
+            text = text[marker.end():].strip()
+        if text and not _INTERNAL.search(text):
+            plain.append(text)
+    text = "\n".join(plain)
+    if _PRIVATE_INPUT.search(text):
+        return ""
+    return safe(text)
+
+
+def from_relay(item, turn, follow):
+    client = item.get("clientId")
+    if isinstance(client, str) and client.startswith("relay-"):
+        return True
+    # Older bridges sent live corrections without client IDs.
+    if not client and follow and follow.get("turn") == turn["id"]:
+        return any(isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
+                   and fingerprint(p["text"]) == follow["hash"]
+                   for p in (item.get("content") or item.get("input") or []))
+    return False
+
+
+def public_items(turn, *, include_user=False):
+    """Visible messages, plans and summaries, optionally interleaved with owner text."""
+    user_number = 0
     for pos, item in enumerate(turn["items"]):
         kind = item.get("type")
+        if include_user and kind in ("userMessage", "steeringUserMessage"):
+            text = user_text(item)
+            if text:
+                # Legacy history can change an accepted steering item into a userMessage.
+                key = fingerprint(f"{turn['id']}:user:{user_number}:{text}")
+                user_number += 1
+                yield key, "**👤 Вы**\n\n" + literal(text), item
+            continue
         if kind == "agentMessage":
             text = item.get("text") or ""
             phase = item.get("phase")
@@ -82,8 +142,8 @@ def public_items(turn):
         yield key, "**" + title + "**" + body[len(title):], item
 
 
-def visible(turn):
-    for key, text, _ in public_items(turn):
+def visible(turn, *, include_user=False):
+    for key, text, _ in public_items(turn, include_user=include_user):
         yield key, text
 
 

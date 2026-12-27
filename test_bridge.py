@@ -197,6 +197,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(calls[1]["params"], {"cwd": CWD, "sandbox": "read-only",
                          "approvalPolicy": "on-request", "model": "sample", "allowProviderModelFallback": False,
                          "config": {"model_reasoning_effort": "high"}})
+        self.assertRegex(calls[2]["params"].pop("clientUserMessageId"), r"^relay-[0-9a-f-]{36}$")
         self.assertEqual(calls[2]["params"], {"threadId": "fresh", "model": "sample", "effort": "high",
                          "input": [{"type": "text", "text": NEW["text"], "text_elements": []}]})
         for bad in ({"model": "fallback"}, {"reasoningEffort": "medium"}, {"reasoningEffort": None}):
@@ -240,6 +241,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertTrue(self.b.observe(json.dumps({"id": sent[-1]["id"], "result": {}})))
         self.assertFalse(self.b.observe('{"id":"extension-request:1","result":{}}'))
         self.assertEqual(sent[0]["method"], "turn/steer")
+        self.assertRegex(sent[0]["params"]["clientUserMessageId"], r"^relay-[0-9a-f-]{36}$")
         self.assertEqual(sent[0]["params"]["expectedTurnId"], "turn1")
         self.assertEqual(sent[0]["params"]["input"][0]["text"], STEER["text"])
         self.assertEqual(sent[2]["method"], "turn/interrupt")

@@ -59,18 +59,21 @@ def dashboard(s, active):
 
 
 def settings(s):
-    def flag(k):
-        return "🟢" if s.get(k, True) else "⚪"
+    def flag(k, default=True):
+        return "🟢" if s.get(k, default) else "⚪"
     text = tr(
-        "**Настройки**\n\nНажмите на переключатель, чтобы изменить уведомления.\n\n"
+        "**Настройки**\n\n«Мои сообщения» пересылает текст из VS Code во все темы с включёнными уведомлениями. "
+        "Текст может содержать личные данные.\n\n"
         "В Telegram остаются **{} последних тем**. "
         "Когда появится следующая, бот удалит самую старую вместе с сообщениями. "
         "Переписка в VS Code сохранится.",
-        "**Settings**\n\nTap a toggle to change notifications.\n\n"
+        "**Settings**\n\n“My messages” forwards your text from VS Code to all unmuted topics. "
+        "It may contain private information.\n\n"
         "Telegram keeps the **{} most recent topics**. When a new topic opens, the bot deletes "
         "the oldest topic and its messages. Your chats stay in VS Code.")
     return (text.format(s.max_topics),
             [[(flag("relay") + tr(" Ответы и ход работы", " Answers and progress"), "relay")],
+             [(flag("my_messages", False) + tr(" Мои сообщения", " My messages"), "my_messages")],
              [(flag("alerts") + tr(" Изменения лимитов", " Limit changes"), "alerts")],
              [(tr("🌐 Язык", "🌐 Language"), "language")],
              [(tr("‹ Главная", "‹ Home"), "menu")]])
@@ -132,6 +135,7 @@ def load_status(state, waiting=False):
 
 
 _HEADINGS = {
+    "**👤 Вы**": "**👤 You**",
     "**💬 Ход работы**": "**💬 Progress**",
     "**✅ Ответ**": "**✅ Answer**",
     "**✍️ Промежуточный ответ**": "**✍️ Partial answer**",
@@ -155,9 +159,14 @@ def dialog_message(row, body):
 
 
 def history(row, recent, limit=6000):
-    """Trim the oldest text first, keeping the heading and dialog name together."""
+    """Keep up to three recent messages from each side, in conversation order."""
     messages = []
-    for body in reversed(recent[-3:]):
+    counts = {False: 0, True: 0}
+    for body in reversed(recent):
+        own = body.startswith("**👤 Вы**\n\n")
+        if counts[own] >= 3:
+            continue
+        counts[own] += 1
         message = dialog_message(row, body)
         if len(message) > limit:
             heading, _, text = message.partition("\n\n")

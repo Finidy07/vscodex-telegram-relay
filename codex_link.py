@@ -106,7 +106,8 @@ class Observer:
 
     async def enqueue(self, thread, text):
         # The submission goes via stdio, never the process list or shell.
-        client_id = str(uuid.uuid4())
+        # A client ID survives queue delivery and is distinct from the submission ID.
+        client_id = "relay-" + str(uuid.uuid4())
         result = await self._call("thread/queue/add", threadId=thread,
                                   input=[dict(type="text", text=text, text_elements=[])],
                                   clientUserMessageId=client_id)

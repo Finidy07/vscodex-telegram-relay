@@ -4,10 +4,34 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from codex_link import Observer, executable, request
+
+
+class RecordingEditor(Observer):
+    """Capture notifications on the editor side of the stdio bridge."""
+    async def _read(self):
+        self.notifications = []
+        stream = self.proc.stdout
+        read = stream.readline
+
+        async def record():
+            line = await read()
+            if line:
+                msg = json.loads(line)
+                if "method" in msg:
+                    self.notifications.append(msg)
+            return line
+
+        with patch.object(stream, "readline", record):
+            await super()._read()
+
+    def events(self, tid, method):
+        return [msg["params"] for msg in self.notifications
+                if msg["method"] == method and msg["params"].get("threadId") == tid]
 
 
 @unittest.skipUnless(os.getenv("RUN_LOCAL_MOCK") == "1", "requires bundled Codex and localhost")
@@ -23,6 +47,7 @@ class RealQueueTest(unittest.IsolatedAsyncioTestCase):
         waiting = asyncio.Event()
         release = asyncio.Event()
         requests = []
+        self.streaming = False
 
         async def mock(reader, writer):
             try:
@@ -35,6 +60,9 @@ class RealQueueTest(unittest.IsolatedAsyncioTestCase):
                     return
                 requests.append(body)
                 waiting.set()
+                if self.streaming:
+                    await self.mock_stream(writer, len(requests))
+                    return
                 await release.wait()
                 sse = (b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_mock"}}\n\n'
                        b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_mock","output":[]}}\n\n')
@@ -68,7 +96,7 @@ base_url = "{url}"
 wire_api = "responses"
 requires_openai_auth = false
 """)
-        owner, observer = Observer(Path(__file__).resolve().with_name("vscode-bridge")), Observer(binary)
+        owner, observer = RecordingEditor(Path(__file__).resolve().with_name("vscode-bridge")), Observer(binary)
         for client in (owner, observer):
             await client.open()
             self.addAsyncCleanup(client.close)
@@ -80,33 +108,147 @@ requires_openai_auth = false
         self.owner, self.observer = owner, observer
         self.waiting, self.release, self.requests = waiting, release, requests
 
+    async def mock_stream(self, writer, n):
+        def emit(kind, **fields):
+            data = json.dumps(dict(type=kind, **fields))
+            writer.write(f"event: {kind}\ndata: {data}\n\n".encode())
+
+        item = dict(type="message", role="assistant", id=f"msg{n}", phase="final_answer", content=[])
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+        emit("response.created", response={"id": f"resp{n}"})
+        emit("response.output_item.added", output_index=0, item=item)
+        emit("response.output_text.delta", item_id=item["id"], output_index=0, content_index=0, delta=f"before_{n} ")
+        await writer.drain()
+        await self.release.wait()
+        try:
+            emit("response.output_text.delta", item_id=item["id"], output_index=0, content_index=0, delta=f"after_{n}.")
+            item["content"] = [dict(type="output_text", text=f"before_{n} after_{n}.")]
+            emit("response.output_item.done", output_index=0, item=item)
+            emit("response.completed", response={"id": f"resp{n}", "output": [item]})
+            await writer.drain()
+        except ConnectionError:
+            # A correction can replace the in-flight provider request.
+            pass
+
+    async def wait_for_editor(self, tid, method, count):
+        async with asyncio.timeout(20):
+            while len(events := self.owner.events(tid, method)) < count:
+                await asyncio.sleep(.025)
+        return events
+
+    async def check_editor_messages(self, tid, texts, relay_start=1):
+        live = [p for p in self.owner.events(tid, "item/completed") if p["item"]["type"] == "userMessage"]
+        self.assertEqual([p["item"]["content"][0]["text"] for p in live], texts)
+        async with asyncio.timeout(5):
+            while True:
+                page = await self.observer.turns(tid)
+                saved = [(t["id"], item) for t in reversed(page["data"]) for item in t["items"]
+                         if item["type"] == "userMessage"]
+                if len(saved) >= len(texts):
+                    break
+                await asyncio.sleep(.05)
+        self.assertEqual([(t, i["id"], i["clientId"]) for t, i in saved],
+                         [(p["turnId"], p["item"]["id"], p["item"]["clientId"]) for p in live])
+        for _, item in saved[relay_start:]:
+            self.assertRegex(item["clientId"], r"^relay-[0-9a-f-]{36}$")
+        return live
+
     async def test_real_queue(self):
+        self.streaming = True
         owner, observer, thread = self.owner, self.observer, self.thread
-        waiting, release, requests = self.waiting, self.release, self.requests
+        release, requests = self.release, self.requests
         await owner._call("turn/start", threadId=thread, input=[{"type": "text", "text": "first_mock"}])
-        await asyncio.wait_for(waiting.wait(), 10)
+        await self.wait_for_editor(thread, "item/agentMessage/delta", 1)
         submitted = await observer.enqueue(thread, "second_mock")
-        self.assertIn(submitted, [q["id"] for q in await owner.queued(thread)])
+        queued, = await owner.queued(thread)
+        self.assertEqual(submitted, queued["id"])
         self.assertEqual(len(requests), 1)
         release.set()
-        async with asyncio.timeout(10):
-            while len(requests) == 1:
-                await asyncio.sleep(.1)
+        await self.wait_for_editor(thread, "turn/completed", 2)
         self.assertIn(b"second_mock", requests[1])
-        async with asyncio.timeout(10):
-            while True:
-                result = await owner._call("thread/read", threadId=thread, includeTurns=True)
-                turns = result["thread"]["turns"]
-                if len(turns) == 2 and turns[-1]["status"] == "completed":
-                    break
-                await asyncio.sleep(.1)
-        # The idle owner polls the database periodically.
+        # No thread/read, resume, or other editor RPC to force a refresh.
         self.assertTrue(await observer.enqueue(thread, "idle_mock"))
-        async with asyncio.timeout(20):
-            while len(requests) < 3:
-                await asyncio.sleep(.1)
+        done = await self.wait_for_editor(thread, "turn/completed", 3)
         self.assertIn(b"idle_mock", requests[2])
         self.assertEqual(await owner.queued(thread), [])
+        live = await self.check_editor_messages(thread, ["first_mock", "second_mock", "idle_mock"])
+        self.assertEqual(live[1]["item"]["clientId"], queued["clientUserMessageId"])
+        self.assertEqual([p["turnId"] for p in live], [p["turn"]["id"] for p in done])
+        self.assertEqual([p["turn"]["status"] for p in done], ["completed"] * 3)
+        deltas = owner.events(thread, "item/agentMessage/delta")
+        for n, event in enumerate(live, start=1):
+            text = "".join(p["delta"] for p in deltas if p["turnId"] == event["turnId"])
+            self.assertEqual(text, f"before_{n} after_{n}.")
+
+    async def test_steer_on_open_stream(self):
+        self.streaming = True
+        tid = self.thread
+        await self.owner._call("turn/start", threadId=tid, input=[{"type": "text", "text": "first_mock"}])
+        first = (await self.wait_for_editor(tid, "item/agentMessage/delta", 1))[0]
+        result = await request(self.sock, dict(op="steer", threadId=tid, turnId=first["turnId"], text="steer_mock"))
+        self.assertEqual(result, {"ok": True})
+        self.release.set()
+        completed, = await self.wait_for_editor(tid, "turn/completed", 1)
+        self.assertEqual(completed["turn"]["status"], "completed")
+        self.assertEqual(len(self.owner.events(tid, "turn/started")), 1)
+        live = await self.check_editor_messages(tid, ["first_mock", "steer_mock"])
+        self.assertEqual([p["turnId"] for p in live], [first["turnId"]] * 2)
+        self.assertIn(b"steer_mock", self.requests[-1])
+        deltas = self.owner.events(tid, "item/agentMessage/delta")
+        self.assertEqual(deltas[-1]["turnId"], first["turnId"])
+        self.assertIn(f"after_{len(self.requests)}.", "".join(p["delta"] for p in deltas))
+
+    async def test_editor_messages_during_stream_without_telegram_echo(self):
+        import bot
+        import i18n
+        from storage import Store
+
+        self.addCleanup(bot.Bot.select_language, i18n.language())
+        self.streaming = True
+        tid = self.thread
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        store.remember(tid, "Project", bot.now())
+        store.db.execute("UPDATE dialogs SET topic=14")
+        store.put("my_messages", time.time_ns() // 1_000_000)
+        tg = AsyncMock()
+        tg.send.return_value = 81
+        client = bot.Bot(tg, self.observer, store)
+        row = store.dialog(tid)
+
+        def copies():
+            return [c.args for c in tg.send.await_args_list if "👤" in c.args[1]]
+
+        async def expect_live(text, count):
+            async with asyncio.timeout(5):
+                while len(copies()) < count:
+                    await client.observe(row, False, client.started)
+                    await asyncio.sleep(.025)
+            self.assertFalse(self.owner.events(tid, "turn/completed"))
+            self.assertIn(tid, (await request(self.sock, {"op":"list"}))["active"])
+            topic, body, buttons, quiet = copies()[-1]
+            self.assertEqual((topic, buttons, quiet), (14, None, True))
+            self.assertIn(text, body)
+
+        await self.owner._call("turn/start", threadId=tid, input=[dict(type="text", text="editor_first")])
+        first = (await self.wait_for_editor(tid, "item/agentMessage/delta", 1))[0]
+        await expect_live("editor_first", 1)
+        await self.owner._call("turn/steer", threadId=tid, expectedTurnId=first["turnId"],
+                               clientUserMessageId="editor-correction", input=[dict(type="text", text="editor_edit")])
+        await expect_live("editor_edit", 2)
+
+        result = await request(self.sock, dict(op="steer", threadId=tid, turnId=first["turnId"], text="from_telegram"))
+        self.assertEqual(result, {"ok": True})
+        await self.observer.enqueue(tid, "queued_telegram")
+        self.release.set()
+        await self.wait_for_editor(tid, "turn/completed", 2)
+        await self.check_editor_messages(tid, ["editor_first", "editor_edit", "from_telegram", "queued_telegram"],
+                                         relay_start=2)
+        for _ in range(2):
+            await client.observe(row, False, client.started)
+        self.assertEqual(len(copies()), 2)
+        self.assertNotIn("from_telegram", str(tg.send.await_args_list))
+        self.assertNotIn("queued_telegram", str(tg.send.await_args_list))
 
     async def test_unloaded_queue(self):
         await self.unloaded_queue(cold=False)
@@ -226,6 +368,8 @@ requires_openai_auth = false
         self.assertEqual(body["model"], model)
         self.assertEqual(body["reasoning"]["effort"], effort)
         self.assertIn(b"selection_mock", self.requests[0])
+        await self.wait_for_editor(result["threadId"], "turn/completed", 1)
+        await self.check_editor_messages(result["threadId"], ["selection_mock"], relay_start=0)
 
     async def test_ultra_from_telegram_to_provider(self):
         import bot

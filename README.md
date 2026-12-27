@@ -76,11 +76,15 @@ After you choose a language, `/start` opens the dashboard. Use `/language` or **
 | **Load in Codex** | Resume a saved conversation in the same project. Pending tasks may start. No duplicate prompt is submitted. |
 | **Reply** · **Write a reply** | Answer questions using a suggested option or free text.For long options, read the numbered list and tap the matching button, such as **Option 2**. Tap **Send reply** to confirm. If the task is disconnected, **Add to queue** submits the reply as the next message. Sensitive fields and command approvals stay in VS Code. |
 | **New chat** | From a topic known to the editor, choose a model and reasoning effort. Ultra appears for supporting models. Tap Telegram’s **Reply** on the prompt and enter your task. Review **Model** and **Effort**, then tap **Create and start**. New threads start read-only with approvals on request. |
-| **History** · **Stop task** | View up to three recent messages or interrupt the current turn with **Yes, stop**. |
-| **Limits** · **Settings** | Check remaining capacity and reset times. Toggle **Answers and progress** or **Limit changes**. |
+| **History** · **Stop task** | View up to three recent messages per side from the available history or interrupt the current turn with **Yes, stop**. |
+| **Limits** · **Settings** | Check remaining capacity and reset times. Toggle **Answers and progress**, **My messages** or **Limit changes**. |
 | **Mute** · **Unmute** | Pause or resume delivery for a single topic. |
 
-Typing creates a draft for ten minutes. Tap **Steer now**, **Add to queue** or **Cancel**. Quotas are sampled every minute, with crossed percentage points grouped into one alert. Monitoring and history reads do not initiate model turns. Explicit tasks, accepted corrections and resumed queued work can consume quota.
+Typing creates a draft for ten minutes. Tap **Steer now**, **Add to queue** or **Cancel**. Steering changes the current task and may interrupt a response in progress. Queued messages wait for the current response to finish and start the next turn in the same chat. A connected editor receives events automatically. An idle chat may take a few seconds to pick up the queue.
+
+**My messages** is off by default. When enabled, new prompts and accepted corrections from VS Code appear silently under **You** across all projects with forwarding enabled. **Answers and progress** and **Mute** apply. Messages submitted through Telegram do not echo back. Use **History** to view earlier text. File attachments and editor context are excluded. Automatic redaction can miss sensitive information.
+
+The relay checks quota every minute. The first change creates one card showing all remaining limits and reset times. Further changes update the same card. If you delete it, the next change creates a replacement. Monitoring and history reads do not initiate model turns. Explicit tasks, accepted corrections and resumed queued work can consume quota.
 
 If VS Code has just started, open any Codex conversation in the matching project. The relay confirms that a message has been queued and updates the same card with the editor connection result. It waits up to ten minutes for the editor to become available. Every five seconds it checks that the same messages are still queued. A queue change, ambiguous window or unconfirmed resume stops the retry. It never submits the prompt again.
 

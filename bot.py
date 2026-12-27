@@ -16,7 +16,7 @@ from codex_link import (STATE, Observer, Rejected, active_sessions, active_compa
 import limits
 import i18n
 from i18n import tr
-from storage import PAGE_SIZE, Store, name, safe, visible, public_items, fingerprint, after_steer
+from storage import PAGE_SIZE, Store, name, safe, visible, public_items, fingerprint, after_steer, from_relay
 from formatting import literal
 import ui
 import new_dialog
@@ -258,19 +258,31 @@ class Bot:
         for turn, send in reversed(turns):
             follow = self.s.get("follow:" + tid)
             first = after_steer(turn, follow)
-            for key, body, item in public_items(turn):
-                question = item.get("questions") if turn is turns[0][0] else None
-                if self.s.seen(tid, key) and not (question and (tid, key) in self.inbox.reopen):
+            since = self.s.get("my_messages", 0)
+            # Older installs have no receipts for owner text. Seed untimed messages
+            # once, then include new corrections in the same ongoing turn.
+            seeded = since and self.s.get("user_head:" + tid) == [since, turn["id"]]
+            for key, body, item in public_items(turn, include_user=bool(since)):
+                pending_questions = item.get("questions") if turn is turns[0][0] and item.get("type") == "agentMessage" else None
+                if self.s.seen(tid, key) and not (pending_questions and (tid, key) in self.inbox.reopen):
                     continue
                 receipt = None
                 reply = follow if item is first else None
+                own = item.get("type") in ("userMessage", "steeringUserMessage")
+                if own:
+                    started = item.get("startedAtMs")
+                    fresh = (started >= since if type(started) is int and started > 0 else
+                             seeded or (turn.get("startedAt") or 0) * 1000 >= since)
+                    if not fresh or from_relay(item, turn, follow) or self.s.get("my_messages") != since:
+                        self.s.mark(tid, key)
+                        continue
                 if (send or reply) and not row["muted"] and self.s.get("relay", True):
-                    if question:
-                        receipt = await self.inbox.history(tid, turn, question, key, reply=reply)
+                    if pending_questions:
+                        receipt = await self.inbox.history(tid, turn, pending_questions, key, reply=reply)
                     else:
-                        quiet = not reply and body.startswith(("**💬", "**💡", "**📋", "**✍️"))
+                        quiet = own or (not reply and body.startswith(("**💬", "**💡", "**📋", "**✍️")))
                         buttons = None if quiet else CONTROLS
-                        if item.get("phase") == "final_answer" and body.rstrip().endswith("?"):
+                        if not own and item.get("phase") == "final_answer" and body.rstrip().endswith("?"):
                             body = body.replace("**✅ Ответ**", "🟠 **Вопрос от Codex**", 1)
                             buttons = [[(tr("✎ Ответить", "✎ Reply"), "reply"), (tr("☰ Управление", "☰ Controls"), "controls")]]
                         topic, mid = await self.post(tid, ui.dialog_message(row, body), buttons,
@@ -280,6 +292,8 @@ class Bot:
                 self.s.mark(tid, key, receipt)
                 if reply and self.s.get("follow:" + tid) == reply:
                     self.s.put("follow:" + tid, None)
+            if since and not seeded:
+                self.s.put("user_head:" + tid, [since, turn["id"]])
             self.s.put("head:" + tid, turn["id"])
 
     async def compactions(self):
@@ -295,8 +309,7 @@ class Bot:
         async with self.quota_lock:
             snapshot = await self.codex.quota()
             state, changes = limits.update(self.s.get("quota", {}), snapshot, now())
-            if changes and self.s.get("alerts", True):
-                await self.tg.send(self.home, "\n\n".join(changes), PANEL)
+            await limits.refresh_card(self.s, self.tg, self.home, state, changes, PANEL)
             self.s.put("quota", state)
             self.s.put("quota_at", now())
             return tr("**Лимиты Codex**   ·   ", "**Codex limits**   ·   ") + ui.clock(now()) + "\n\n" + limits.bars(state)
@@ -477,8 +490,10 @@ class Bot:
         elif op == "limits":
             snapshot = await self.quota()
             await self.panel(topic, snapshot, [[(tr("Обновить", "Refresh"), "limits"), (tr("‹ Главная", "‹ Home"), "menu")]], source)
-        elif op in ("settings", "relay", "alerts"):
-            if op != "settings":
+        elif op in ("settings", "relay", "alerts", "my_messages"):
+            if op == "my_messages":
+                self.s.put(op, 0 if self.s.get(op) else time.time_ns() // 1_000_000)
+            elif op != "settings":
                 self.s.put(op, not self.s.get(op, True))
             await self.panel(topic, *ui.settings(self.s), source)
         elif op == "open" and arg.isdecimal():
@@ -510,7 +525,8 @@ class Bot:
                     await self.tg.send(topic, tr("Не удалось загрузить историю. Попробуйте ещё раз через несколько секунд.",
                                                  "Could not load history. Try again in a few seconds."), CONTROLS)
                     return
-                recent = [text for t in reversed(page["data"]) for _, text in visible(t)]
+                include_user = self.s.get("my_messages") and self.s.get("relay", True) and not row["muted"]
+                recent = [text for t in reversed(page["data"]) for _, text in visible(t, include_user=include_user)]
                 await self.tg.send(topic, ui.history(row, recent), CONTROLS)
             elif op == "queue":
                 try:

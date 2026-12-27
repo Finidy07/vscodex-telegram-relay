@@ -1,6 +1,8 @@
 """Codex quota snapshots. Store only window details keyed by limitId and slot."""
 
 from datetime import datetime, timezone
+import hashlib
+
 from i18n import tr
 
 DISPLAY_TZ = timezone.utc
@@ -139,3 +141,36 @@ def bars(state, compact=False):
                 line += "\n" + reset[0].upper() + reset[1:]
             sections.append(line)
     return "\n\n".join(sections) or tr("Данные о лимитах пока недоступны.", "Usage data is not available yet.")
+
+
+def _card_text(state):
+    from formatting import format_parts, literal
+    text = tr("📊 **Остаток лимитов**", "📊 **Remaining quota**") + "\n\n" + bars(state)
+    if len(format_parts(text)) == 1:
+        return text
+    # A multi-part panel would leave old fragments behind on every edit.
+    parts = format_parts(literal(render(state)), limit=3650)
+    text = parts[0][0]
+    if len(parts) > 1:
+        text = text.rpartition("\n")[0].rstrip() + tr(
+            "\n\n… Все окна доступны в разделе «Лимиты».", "\n\n… Open Limits for all windows.")
+    return literal(text)
+
+
+async def refresh_card(store, tg, topic, state, changes, rows):
+    """Keep one quota message separate from the owner's navigable menu."""
+    if not state or not store.get("alerts", True):
+        return
+    card = store.get("quota_card", {})
+    mid = card.get("mid") if card.get("topic") == topic else None
+    if not mid and not changes:
+        return  # The first snapshot is a silent baseline.
+    text = _card_text(state)
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    if mid:
+        if card.get("digest") == digest:
+            return
+        mid = await tg.panel(topic, text, rows, mid)
+    else:
+        mid = await tg.send(topic, text, rows)
+    store.put("quota_card", {"topic": topic, "mid": mid, "digest": digest})

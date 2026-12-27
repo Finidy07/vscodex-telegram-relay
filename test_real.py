@@ -109,6 +109,12 @@ requires_openai_auth = false
         self.assertEqual(await owner.queued(thread), [])
 
     async def test_unloaded_queue(self):
+        await self.unloaded_queue(cold=False)
+
+    async def test_unloaded_queue_after_reload(self):
+        await self.unloaded_queue(cold=True)
+
+    async def unloaded_queue(self, cold):
         # A previous window finished work. A different window knows only the project.
         import bot
         from storage import Store
@@ -127,11 +133,18 @@ requires_openai_auth = false
         self.addAsyncCleanup(editor.close)
         sock = self.sock.with_name(str(editor.proc.pid) + ".sock")
         self.enterContext(patch("codex_link.STATE", sock.parent.parent))
-        await editor._call("thread/start", cwd=str(Path.home()), modelProvider="mock",
-                           sandbox="read-only", approvalPolicy="on-request")
-        self.assertNotIn(tid, (await request(sock, {"op":"list"}))["known"])
         self.assertEqual(await request(sock, {"op":"locate","threadId":tid}),
-                         {"ok":True,"status":"notLoaded"})
+                         {"ok":False,"error":"project"})
+
+        async def open_project():
+            await editor._call("thread/start", cwd=str(Path.home()), modelProvider="mock",
+                               sandbox="read-only", approvalPolicy="on-request")
+            self.assertNotIn(tid, (await request(sock, {"op":"list"}))["known"])
+            self.assertEqual(await request(sock, {"op":"locate","threadId":tid}),
+                             {"ok":True,"status":"notLoaded"})
+
+        if not cold:
+            await open_project()
         self.assertEqual(len(self.requests), 1)
         store = Store(":memory:")
         self.addCleanup(store.db.close)
@@ -140,8 +153,21 @@ requires_openai_auth = false
         client = bot.Bot(AsyncMock(), observer, store)
         key = client.draft(14, tid, "write", None, "after_resume_mock")
         result = await client.apply(14, tid, "enqueue", key)
-        self.assertIn("Диалог загружен", result)
-        await client.apply(14, tid, "enqueue", key)
+        if cold:
+            self.assertIn("10 минут", result)
+            self.assertIn(tid, client.pending_loads)
+            await client.apply(14, tid, "enqueue", key)
+            await client.retry_loads()
+            self.assertEqual(len(self.requests), 1)
+            self.assertEqual(len(await observer.queued(tid)), 1)
+        else:
+            self.assertIn("Диалог загружен", result)
+            await client.apply(14, tid, "enqueue", key)
+        if cold:
+            await open_project()
+        await client.retry_loads()
+        await client.retry_loads()
+        self.assertFalse(client.pending_loads)
         async with asyncio.timeout(20):
             while len(self.requests) == 1 or (await editor._call(
                     "thread/read", threadId=tid))["thread"]["status"]["type"] != "idle":

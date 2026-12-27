@@ -271,3 +271,45 @@ class Control(unittest.IsolatedAsyncioTestCase):
             recent = self.tg.send.await_args
             self.assertEqual(recent.args[0], topic)
             self.assertIn(f"\n{title}\n\n{text}",format_parts(recent.args[1])[0][0])
+
+    async def test_cold_editor_is_distinct_from_rejection_and_wrong_project(self):
+        import codex_link
+        from pathlib import Path
+        known, reason = [], "project"
+        async def rpc(path, msg):
+            if msg["op"] == "list":
+                return {"active": {}, "known": known}
+            self.assertEqual(msg["op"], "locate")
+            return {"ok":False, "error":reason}
+        with patch("codex_link.STATE") as state, patch("codex_link.request", side_effect=rpc):
+            (state / "bridge").glob.return_value = [Path("/test/1.sock")]
+            self.assertEqual(await codex_link.ensure_loaded("B"), "cold")
+            known.append("A")
+            self.assertEqual(await codex_link.ensure_loaded("B"), "project")
+            reason = "rejected"
+            self.assertEqual(await codex_link.ensure_loaded("B"), "rejected")
+
+    async def test_only_unchanged_pending_queue_can_resume(self):
+        self.ob.queued.return_value = [{"id":"one"}]
+        with patch("bot.ensure_loaded", AsyncMock(side_effect=["cold","busy","resumed"])) as load:
+            await self.tap(10,"load")
+            self.assertIn("10 минут", self.tg.send.await_args.args[1])
+            for _ in range(3):
+                await self.bot.retry_loads()
+            self.assertFalse(self.bot.pending_loads)
+            self.assertEqual(load.await_count, 3)
+        self.ob.enqueue.assert_not_awaited()
+
+    async def test_no_retry_after_queue_change_expiry_or_uncertain_resume(self):
+        for state, updated, delta in (("cold",[],0),("project",[{"id":"other"}],0),
+                                      ("offline",[{"id":"one"}],601),("unconfirmed",[{"id":"one"}],0),
+                                      ("ambiguous",[{"id":"one"}],0)):
+            self.ob.queued.return_value = [{"id":"one"}]
+            with patch("bot.ensure_loaded", AsyncMock(return_value=state)) as load:
+                await self.bot.load_dialog("B")
+                self.ob.queued.return_value = updated
+                with patch("bot.now",return_value=bot.now()+delta):
+                    await self.bot.retry_loads()
+                self.assertFalse(self.bot.pending_loads)
+                load.assert_awaited_once_with("B")
+        self.ob.enqueue.assert_not_awaited()

@@ -139,10 +139,10 @@ class Questions(unittest.IsolatedAsyncioTestCase):
         card = q.Card(TID, TURN, FIELDS, BINDING, answers=["Первый", "Текст"])
         for sessions in ({}, {TID: (SOCK, "next")}, {TID: (Path("/mock/other.sock"), TURN)}):
             self.sessions.return_value = sessions
-            self.assertEqual(await card.deliver(self.codex), q.STALE)
+            self.assertEqual(await card.deliver(self.bot), q.STALE)
         self.sessions.return_value = {TID: BINDING}
         self.codex.turns.return_value = {"data": [dict(self.turn, id="next")]}
-        self.assertEqual(await card.deliver(self.codex), q.STALE)
+        self.assertEqual(await card.deliver(self.bot), q.STALE)
         self.rpc.assert_not_awaited()
         self.codex.enqueue.assert_not_awaited()
 
@@ -185,7 +185,7 @@ class Questions(unittest.IsolatedAsyncioTestCase):
         send = await self.prepare()
         self.assertIn("очеред", str(self.tg.panel.await_args.args[2]))
         self.codex.enqueue.assert_not_awaited()
-        with patch("codex_link.ensure_loaded", AsyncMock(return_value="resumed")) as load:
+        with patch("bot.ensure_loaded", AsyncMock(return_value="resumed")) as load:
             await self.tap(send)
             await self.tap(send)
             load.assert_awaited_once_with(TID)

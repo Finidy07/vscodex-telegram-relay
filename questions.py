@@ -4,8 +4,6 @@ import json
 import secrets
 import time
 
-import codex_link
-import ui
 
 from codex_link import STATE, active_sessions, live_action, request, Rejected
 from formatting import literal
@@ -100,7 +98,8 @@ class Card:
             rows.append([("‹ Сначала", prefix + "reset")])
         return "\n".join(lines), rows
 
-    async def deliver(self, codex):
+    async def deliver(self, bot):
+        codex = bot.codex
         if self.rpc:
             packet = {"op": "answer", "key": self.rpc, "threadId": self.tid, "turnId": self.turn,
                       "answers": {q["id"]: answer for q, answer in zip(self.questions, self.answers)}}
@@ -116,8 +115,8 @@ class Card:
             # This route is offered only by a separate, explicitly labelled queue button.
             text = "\n".join(f"Ответ на вопрос «{q['title']}» — {a}"
                              for q, a in zip(self.questions, self.answers))
-            await codex.enqueue(self.tid, text)
-            return "✓ Ответ добавлен в очередь. " + ui.load_status(await codex_link.ensure_loaded(self.tid))
+            submitted = await codex.enqueue(self.tid, text)
+            return "✓ Ответ добавлен в очередь. " + await bot.load_dialog(self.tid, submitted)
         live = await request(self.binding[0], {"op": "async-id", "threadId": self.tid,
                                                "turnId": self.turn, "questions": self.questions})
         if not live.get("ok") or not live.get("id"):
@@ -210,7 +209,7 @@ class Inbox:
                 return
             self.cards.pop(key, None)
             try:
-                result = await card.deliver(self.bot.codex)
+                result = await card.deliver(self.bot)
             except (OSError, Rejected, ValueError, KeyError):
                 result = UNKNOWN
             summary = "\n\n".join(literal(shorten(safe(q["title"]), 180)) + "\n> " + literal(shorten(safe(a), 320))

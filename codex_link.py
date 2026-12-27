@@ -167,6 +167,8 @@ async def project_window(thread):
 
 async def ensure_loaded(tid):
     """Use only the editor for resume. Never replay a queue submission or start a second turn."""
+    failures = set()
+
     async def locate(path):
         try:
             state = await request(path, {"op": "list"})
@@ -175,8 +177,15 @@ async def ensure_loaded(tid):
             result = await request(path, {"op": "locate", "threadId": tid})
             if result.get("ok") is True and result.get("status") in ("idle", "active", "notLoaded"):
                 return path, result["status"], tid in state["known"]
+            error = result.get("error")
+            if error == "project" and not state.get("known"):
+                failures.add("cold")
+            elif error in ("project", "busy", "stale"):
+                failures.add(error)
+            else:
+                failures.add("rejected")
         except (OSError, KeyError, ValueError, TypeError, AttributeError):
-            pass
+            failures.add("offline")
         return None
 
     paths = (STATE / "bridge").glob("*.sock")
@@ -184,7 +193,8 @@ async def ensure_loaded(tid):
     loaded = [r for r in matches if r[1] != "notLoaded"]
     candidates = loaded or [r for r in matches if r[2]] or matches
     if not candidates:
-        return "offline"
+        # Keep lookup failures distinct from timeouts after a resume was sent.
+        return next((e for e in ("cold", "project", "busy", "stale", "rejected") if e in failures), "offline")
     if len(candidates) != 1:
         return "ambiguous"
     path, status, _ = candidates[0]

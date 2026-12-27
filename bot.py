@@ -22,6 +22,7 @@ import settings
 
 
 LIFETIME = 600
+RETRY_LOOKUP = {"offline", "busy", "cold", "project"}
 
 
 def now():
@@ -38,6 +39,8 @@ class Bot:
         self.pages = {}
         self.watch = {}
         self.retry_scan = {}
+        self.pending_loads = {}
+        self.load_lock = asyncio.Lock()
         self.started = now()
         self.home = None
 
@@ -45,6 +48,7 @@ class Bot:
         self.inbox = Inbox(self)
 
     def forget(self, tid, topic):
+        self.pending_loads.pop(tid, None)
         self.s.unbind(tid, topic)
         self.inbox.forget(topic)
         self.new_prompts.pop(topic, None)
@@ -291,6 +295,44 @@ class Bot:
         preview = literal(ui.shorten(safe(text), 160))
         await self.tg.send(topic, f"**{hint}**   ·   10 мин\n\n> {preview}", choices, True)
 
+    async def load_dialog(self, tid, submitted=None):
+        """Defer only a lookup that failed before a resume RPC was sent."""
+        async with self.load_lock:
+            self.pending_loads.pop(tid, None)
+            state = await ensure_loaded(tid)
+            if state in RETRY_LOOKUP:
+                try:
+                    ids = tuple(q["id"] for q in await self.codex.queued(tid))
+                except (OSError, Rejected, ValueError, KeyError):
+                    ids = ()
+                if ids and (submitted is None or submitted in ids):
+                    self.pending_loads[tid] = (now() + LIFETIME, ids)
+            return ui.load_status(state, tid in self.pending_loads)
+
+    async def retry_loads(self):
+        for tid in list(self.pending_loads):
+            async with self.load_lock:
+                pending = self.pending_loads.get(tid)
+                if not pending:
+                    continue
+                expires, expected = pending
+                if now() >= expires:
+                    self.pending_loads.pop(tid, None)
+                    continue
+                try:
+                    ids = tuple(q["id"] for q in await self.codex.queued(tid))
+                except (OSError, Rejected, ValueError, KeyError):
+                    continue
+                if tid not in self.pending_loads:
+                    continue
+                # A changed queue invalidates this request. Never retry a resume with an unknown outcome.
+                self.pending_loads.pop(tid)
+                if ids != expected or now() >= expires:
+                    continue
+                state = await ensure_loaded(tid)
+                if state in RETRY_LOOKUP and self.s.dialog(tid)["topic"]:
+                    self.pending_loads[tid] = pending
+
     async def apply(self, topic, tid, op, key):
         draft = self.drafts.get(key)
         if not draft or draft[1:3] != (topic, tid) or draft[0] < now():
@@ -306,8 +348,8 @@ class Bot:
             return "Неверная кнопка."
         self.drafts.pop(key)
         if op == "enqueue":
-            await self.codex.enqueue(tid, text)
-            return "🕓 Добавлено в очередь. " + ui.load_status(await ensure_loaded(tid))
+            submitted = await self.codex.enqueue(tid, text)
+            return "🕓 Добавлено в очередь. " + await self.load_dialog(tid, submitted)
         if op == "steer":
             # Install the marker before the RPC. A reply can arrive before its acknowledgement.
             previous = self.s.get("follow:" + tid)
@@ -366,7 +408,7 @@ class Bot:
                 await self.tg.send(topic, "**Ответ для Codex**\n\nНапишите сообщение в эту тему и "
                                    "выберите способ отправки.", quiet=True)
             elif op == "load":
-                await self.tg.send(topic, ui.load_status(await ensure_loaded(tid)), CONTROLS)
+                await self.tg.send(topic, await self.load_dialog(tid), CONTROLS)
             elif op == "history":
                 page = await self.codex.turns(tid)
                 recent = [text for t in reversed(page["data"]) for _, text in visible(t)]
@@ -467,7 +509,8 @@ async def main():
         await bot.setup()
         tasks = [asyncio.create_task(job) for job in (
             bot.poll(), bot.periodic(bot.scan, 4), bot.periodic(bot.quota, 60),
-            bot.periodic(bot.refresh_names, 60), bot.periodic(bot.inbox.poll, 3), quit_event.wait())]
+            bot.periodic(bot.refresh_names, 60), bot.periodic(bot.inbox.poll, 3),
+            bot.periodic(bot.retry_loads, 5), quit_event.wait())]
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()

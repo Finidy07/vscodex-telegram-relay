@@ -78,6 +78,8 @@ Look for `active (running)` and a **Codex · Управление и лимит�
 
 Typing creates a draft for ten minutes. Sending requires a button press. Quotas are sampled every minute, with crossed percentage points grouped into one alert. Monitoring and history reads do not initiate model turns. Explicit tasks, accepted corrections and resumed queued work can consume quota.
 
+If VS Code has just started, open any Codex conversation in the matching project. For a queued message the relay waits up to ten minutes for the editor to become available. Every five seconds it checks that the same messages are still queued. A queue change, ambiguous window or unconfirmed resume stops the retry. It never submits the prompt again.
+
 ## Configuration
 
 The wizard writes `~/.config/vscodex-telegram-relay/config.toml`. See the [schema example](config.example.toml). The sample uses invalid zero IDs to prevent accidental routing.

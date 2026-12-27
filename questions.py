@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 import json
 import secrets
 import time
+import unicodedata
 
 
 from codex_link import STATE, active_sessions, live_action, request, Rejected
@@ -27,6 +28,12 @@ def unknown():
 
 def encoded(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def long_option(text):
+    # Telegram buttons are single-line. Reserve room for the number and padding.
+    return (len(text.splitlines()) > 1 or
+            sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text) > 22)
 
 
 def structured_reply(item_id, questions, answers):
@@ -96,14 +103,20 @@ class Card:
             title += f"   ·   {step + 1} {tr('из', 'of')} {len(self.questions)}"
         lines = [title, "", literal(safe(q["title"]))]
         rows = []
-        for i, option in enumerate(q.get("options") or []):
-            value = safe(option)
+        options = [(option, safe(option)) for option in q.get("options") or []]
+        numbered = any(long_option(value) for _, value in options)
+        for i, (option, value) in enumerate(options):
             desc = (q.get("descriptions") or {}).get(option)
-            if desc or len(value) > 40:
+            if desc or numbered:
                 lines += ["", f"**{i+1}.**  " + literal(value)]
                 if desc:
                     lines.append(literal(safe(desc)))
-            rows.append([(f"{i+1}.  " + shorten(value, 38), prefix + str(i))])
+            if numbered:
+                if i % 2 == 0:
+                    rows.append([])
+                rows[-1].append((tr(f"Вариант {i+1}", f"Option {i+1}"), prefix + str(i)))
+            else:
+                rows.append([(f"{i+1}.  " + " ".join(value.split()), prefix + str(i))])
         if q.get("free", True):
             rows.append([(tr("✎ Свой ответ", "✎ Write a reply"), prefix + "text")])
         if step:

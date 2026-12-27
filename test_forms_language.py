@@ -82,3 +82,12 @@ class FormLanguage(IsolatedAsyncioTestCase):
         switch("ru")
         self.assertEqual(await card.deliver(bot), questions.STALE)
         bot.codex.enqueue.assert_not_awaited()
+
+    def test_numbered_choices_share_the_same_callback_in_both_languages(self):
+        field = dict(title="Pick one", options=["No", "Keep both files and create a backup"])
+        card = questions.Card("chat", "turn", [field])
+        english = card.format()[1][0]
+        self.assertEqual([label for label, key in english], ["Option 1", "Option 2"])
+        switch("ru")
+        russian = card.format()[1][0]
+        self.assertEqual([key for label, key in english], [key for label, key in russian])

@@ -1,0 +1,236 @@
+"""Offline authenticator and session tests with the public RFC 6238 test key."""
+import asyncio
+import base64
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import bot
+import i18n
+import settings
+from storage import Store
+from telegram_api import BotAPI, Telegram
+import totp
+
+
+KEY = base64.b32encode(b"12345678901234567890").decode()
+
+
+class Codes(unittest.TestCase):
+    def test_rfc_6238_sha1_last_six_digits(self):
+        for timestamp, code in ((59, "287082"), (1111111109, "081804"), (1111111111, "050471"),
+                                (1234567890, "005924"), (2000000000, "279037"),
+                                (20000000000, "353130")):
+            self.assertEqual(totp.match(KEY, code, timestamp), timestamp // 30)
+        for code in ("28708", "0287082", "２８７０８２", "287082\n", "abcdef"):
+            self.assertIsNone(totp.match(KEY, code, 59))
+        self.assertEqual(totp.match(KEY, "287082", 29), 1)
+        self.assertEqual(totp.match(KEY, "287082", 60), 1)
+        self.assertIsNone(totp.match(KEY, "287082", 90))
+
+    def test_settings_are_opt_in_and_strict(self):
+        old = settings.Settings(3, 5)
+        self.assertFalse(old.totp_enabled)
+        self.assertEqual(old.totp_hours, 12)
+        for value in (0, 169, True, 2.5, "12"):
+            with self.assertRaises(settings.SetupError):
+                settings.Settings(3, 5, totp_hours=value)
+        for value in (1, "true", None):
+            with self.assertRaises(settings.SetupError):
+                settings.Settings(3, 5, totp_enabled=value)
+
+
+class Access(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.addCleanup(bot.Bot.select_language, i18n.language())
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(settings, "TOTP_SECRET", directory / "totp.secret"))
+        self.clock = self.enterContext(patch("time.time", return_value=59))
+        self.enterContext(patch("bot.active_sessions", return_value={}))
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.db.close)
+        self.store.put("language", "en")
+        self.store.put("control", 7)
+        self.store.put("control_title", "Codex · Controls and limits")
+        self.store.remember("A", "private title", 1)
+        self.store.db.execute("UPDATE dialogs SET topic=9")
+        totp.enroll(self.store, KEY, 0)
+        self.session = totp.Session(self.store, 12)
+        self.tg, self.editor = AsyncMock(), AsyncMock()
+        self.tg.owner, self.tg.bot_id = 123, 42
+        self.tg.panel.return_value = 456
+        self.editor.threads.return_value = {"data": []}
+        self.editor.turns.return_value = {"data": []}
+        self.client = bot.Bot(self.tg, self.editor, self.store, self.session)
+
+    def message(self, text, **kwargs):
+        return {"message": dict({"date": int(self.clock()), "message_thread_id": 9,
+                "message_id": 5, "text": text, "chat": {"type": "private", "id": 123},
+                "from": {"id": 123}}, **kwargs)}
+
+    def button(self, data):
+        msg = self.message("", **{"from": {"id": 42}})["message"]
+        return {"callback_query": {"from": {"id": 123}, "id": "q", "message": msg, "data": data}}
+
+    def test_missing_invalid_or_public_secret_fails_closed(self):
+        for value, mode in ((KEY, 0o644), ("invalid", 0o600)):
+            settings.private_write(settings.TOTP_SECRET, value)
+            settings.TOTP_SECRET.chmod(mode)
+            with self.assertRaises(settings.SetupError):
+                totp.Session(self.store, 12)
+        settings.TOTP_SECRET.unlink()
+        with self.assertRaises(settings.SetupError):
+            totp.Session(self.store, 12)
+
+    def test_throttle_across_restarts_and_stale_codes(self):
+        for _ in range(5):
+            self.assertFalse(self.session.verify("999999", 59))
+        restarted = totp.Session(self.store, 12)
+        self.assertFalse(restarted.verify("287082", 59))
+        self.clock.return_value = 1111111109
+        self.assertFalse(restarted.verify("081804", 59))
+        self.assertTrue(restarted.verify("081804", 1111111109))
+        self.assertFalse(totp.Session(self.store, 12).remaining())
+
+    async def test_locked_startup_private_only_and_callback_barrier(self):
+        await self.client.setup()
+        self.assertIn("Locked", self.tg.panel.await_args.args[1])
+        for extra in ({"from": {"id": 5}}, {"chat": {"type": "group", "id": 123}},
+                      {"forward_origin": {"type": "user"}}, {"via_bot": {"id": 42}}):
+            await self.client.handle(self.message("/unlock 287082", **extra))
+        self.tg.call.assert_not_awaited()
+        self.assertFalse(self.session.remaining())
+        self.assertEqual(self.store.get("totp")["failures"], 0)
+        for action in ("history", "load", "enqueue:1", "stop", "q:a:0:send", "language:ru"):
+            await self.client.handle(self.button(action))
+        for text in ("/menu", "/language", "/start", "instructions"):
+            await self.client.handle(self.message(text))
+        self.assertFalse(self.client.drafts)
+        self.assertEqual(self.store.get("language"), "en")
+        self.assertFalse(self.editor.mock_calls)
+        self.assertNotIn("private title", str(self.tg.mock_calls))
+        for call in self.tg.panel.await_args_list[1:]:
+            self.assertEqual(call.args[3], 456)
+
+    async def test_one_prompt_across_topics_and_restart_then_remove_both_messages(self):
+        await self.client.setup()
+        self.tg.panel.assert_awaited_once_with(7, self.client.lock_prompt(), [], None)
+        await self.client.handle(self.message("/lock"))
+        await self.client.handle(self.message("/unlock"))
+        await self.client.handle(self.message("123456"))
+        self.assertIn("Code rejected", self.tg.panel.await_args.args[1])
+        self.tg.call.assert_awaited_once_with("deleteMessage", message_id=5)
+        self.tg.call.reset_mock()
+        restarted = bot.Bot(self.tg, self.editor, self.store, totp.Session(self.store, 12))
+        await restarted.setup()
+        for call in self.tg.panel.await_args_list[1:]:
+            self.assertEqual(call.args[3], 456)
+        self.tg.call.return_value = True
+        await restarted.handle(self.message("/unlock 287082", message_id=6))
+        self.assertCountEqual([c.kwargs["message_id"] for c in self.tg.call.await_args_list], [6, 456])
+        self.assertIsNone(self.store.get("lock_prompt"))
+        await restarted.handle(self.message("/lock"))
+        self.assertIsNone(self.tg.panel.await_args.args[3])
+
+    async def test_old_prompt_does_not_prevent_code_deletion_or_login(self):
+        await self.client.setup()
+        self.tg.call.side_effect = [True, OSError()]
+        with self.assertLogs(level="WARNING"):
+            await self.client.handle(self.message("287082"))
+        self.assertEqual(self.tg.call.await_args_list[0].kwargs["message_id"], 5)
+        self.assertTrue(self.session.remaining())
+        self.assertEqual(self.store.get("lock_prompt"), 456)
+
+    async def test_unlock_expiry_and_replay(self):
+        await self.client.handle(self.message("/unlock 287082"))
+        self.tg.call.assert_awaited_once_with("deleteMessage", message_id=5)
+        self.assertNotIn("287082", str(self.tg.mock_calls))
+        self.assertNotIn("287082", str(self.editor.mock_calls))
+        self.assertTrue(self.client.ready)
+        self.assertEqual(self.session.expires, 59 + 43200)
+        self.editor.turns.reset_mock()  # Ignore the initial scan.
+        self.clock.return_value += 43199
+        await self.client.handle(self.button("history"))
+        self.editor.turns.assert_awaited_once_with("A")
+        self.clock.return_value += 1
+        await self.client.handle(self.button("history"))
+        self.editor.turns.assert_awaited_once()
+        self.assertFalse(self.session.remaining())
+        self.clock.return_value = 59
+        self.assertFalse(self.session.remaining())
+        self.assertFalse(totp.Session(self.store, 12).verify("287082", 59))
+
+    async def test_timeout_limits_inflight_work_without_swallowing_network_errors(self):
+        self.assertTrue(self.session.verify("287082", 59))
+        failed = AsyncMock(side_effect=TimeoutError)
+        with self.assertRaises(TimeoutError):
+            await self.session.run(failed)
+        async def late():
+            await asyncio.sleep(10)
+            self.fail("continued after expiry")
+        with patch.object(self.session, "remaining", return_value=0.01):
+            await asyncio.wait_for(self.session.run(late), 1)
+        self.assertFalse(self.session.operations)
+
+    async def test_lost_welcome_panel_does_not_suspend_workers(self):
+        self.tg.panel.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            await self.client.handle(self.message("/unlock 287082"))
+        self.assertTrue(self.client.ready)
+        self.assertTrue(self.session.remaining())
+        job = AsyncMock()
+        with patch("bot.asyncio.sleep", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.client.periodic(job, 4)
+        job.assert_awaited_once()
+
+    async def test_no_stale_actions_during_unlock_and_immediate_lock(self):
+        self.client.pending_loads["A"] = (1000, ("id",))
+        self.client.draft(9, "A", "write", None, "expired")
+        async def deletion(*args, **kwargs):
+            self.assertFalse(self.client.pending_loads)
+            self.assertFalse(self.client.drafts)
+            raise OSError()
+        self.tg.call.side_effect = deletion
+        with self.assertLogs(level="WARNING"):
+            await self.client.handle(self.message("287082"))
+        self.assertTrue(self.session.remaining())
+        self.tg.call.side_effect = None
+        await self.client.handle(self.message("123456"))
+        self.assertEqual(len(self.client.drafts), 1)
+        self.assertEqual(self.store.get("totp")["failures"], 0)
+        await self.client.handle(self.message("/lock"))
+        self.assertFalse(self.client.drafts)
+        self.assertFalse(self.session.remaining())
+        await self.client.handle(self.message("287082"))
+        self.assertFalse(self.session.remaining())
+
+    async def test_suspended_delivery_cancelled_and_workers_blocked(self):
+        self.assertTrue(self.session.verify("287082", 59))
+        self.client.ready = True
+        started = asyncio.Event()
+        async def work():
+            started.set()
+            await asyncio.sleep(10)
+            await self.tg.send(9, "sensitive")
+        task = asyncio.create_task(self.session.run(work))
+        await asyncio.wait_for(started.wait(), 1)
+        await self.client.handle(self.message("/lock"))
+        await asyncio.wait_for(task, 1)
+        self.assertNotIn("sensitive", str(self.tg.mock_calls))
+        for fn in (self.client.scan, self.client.quota, self.client.refresh_names,
+                   self.client.retry_loads, self.client.inbox.poll):
+            with patch("bot.asyncio.sleep", side_effect=asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.client.periodic(fn, 1)
+        self.assertFalse(self.editor.mock_calls)
+        self.tg.rename.assert_not_awaited()
+
+    async def test_deletion_is_owner_only(self):
+        transport = Telegram(None, 123)
+        with patch("telegram_api.asyncio.to_thread", AsyncMock(return_value=True)) as send:
+            with self.assertRaises(ValueError):
+                await BotAPI(None).call("deleteMessage", chat_id=1, message_id=5)
+            await transport.call("deleteMessage", chat_id=1, message_id=5)
+            self.assertEqual(send.await_args.args[2], dict(chat_id=123, message_id=5))

@@ -19,7 +19,7 @@ UNIT = settings.APP + ".service"
 SYSTEMD = Path.home() / ".config/systemd/user"
 FILES = ("bot.py", "codex_link.py", "configure.py", "i18n.py", "formatting.py", "limits.py",
          "new_dialog.py", "questions.py", "settings.py", "storage.py", "telegram_api.py",
-         "ui.py", "vscode-bridge")
+         "totp.py", "ui.py", "vscode-bridge", "vendor/__init__.py", "vendor/qrcodegen.py")
 
 
 def copy(name, directory):
@@ -42,6 +42,7 @@ def install():
         raise settings.SetupError("Run install.py from a separate checkout.")
     os.umask(0o077)
     settings.private_dir(DEST)
+    settings.private_dir(DEST / "vendor")
     settings.private_dir(settings.CONFIG)
     settings.private_dir(settings.STATE)
     SYSTEMD.mkdir(parents=True, exist_ok=True)

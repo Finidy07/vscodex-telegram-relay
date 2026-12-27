@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import bot
+from formatting import format_parts
 import questions as q
 from storage import Store
 
@@ -82,6 +83,32 @@ class Questions(unittest.IsolatedAsyncioTestCase):
         await self.tap(self.button("text"))
         await self.text('  Сравнить "до"\nи после  ')
         return self.button("send")
+
+    async def test_long_options_use_numbers_and_keep_full_answers(self):
+        long_text = "Установить библиотеку в окружение проекта без внешних команд"
+        options = ["Да", long_text, "Написать [другой] ответ"]
+        field = dict(title="Как поступить?", options=options, descriptions={"Да": "Сразу"})
+        card = q.Card(TID, TURN, [field], BINDING)
+        await self.inbox.show(card)
+        text, rows = card.format()
+        rendered = format_parts(text)[0][0]
+        for i, option in enumerate(options, 1):
+            self.assertIn(f"{i}.  {option}", rendered)
+        self.assertIn("Сразу", rendered)
+        self.assertEqual([[label for label, key in row] for row in rows[:2]],
+                         [["Вариант 1", "Вариант 2"], ["Вариант 3"]])
+        self.assertEqual(rows[-1][0][1], self.button("text"))
+        await self.tap(rows[0][1][1])
+        self.assertEqual(card.answers, [long_text])
+        self.assertIn(long_text, self.tg.panel.await_args.args[1])
+
+    def test_short_options_stay_readable_and_wide_options_use_numbers(self):
+        for option in ("Первая строка\nВторая строка", "漢" * 12, "🙂" * 12):
+            self.assertTrue(q.long_option(option))
+        card = q.Card(TID, TURN, [dict(title="Готово?", options=["Да", "Нет"])])
+        text, rows = card.format()
+        self.assertNotIn("Да", text)
+        self.assertEqual([row[0][0] for row in rows[:2]], ["1.  Да", "2.  Нет"])
 
     async def test_confirmation_and_live_id(self):
         send = await self.prepare()

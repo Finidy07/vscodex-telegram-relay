@@ -89,7 +89,8 @@ class BotAPI:
         return result["result"]
 
     async def call(self, method, **params):
-        if method in {"sendMessage", "createForumTopic", "deleteForumTopic", "editForumTopic", "editMessageText"}:
+        if method in {"sendMessage", "deleteMessage", "createForumTopic", "deleteForumTopic",
+                      "editForumTopic", "editMessageText"}:
             if not isinstance(self, Telegram):
                 raise ValueError("no private owner configured")
             params["chat_id"] = self.owner

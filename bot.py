@@ -3,11 +3,14 @@
 import asyncio
 from datetime import datetime
 import fcntl
+import http.client
+import json
 import logging
 import os
 import re
 import secrets
 import signal
+import ssl
 import sys
 import time
 
@@ -366,12 +369,42 @@ class Bot:
             return
         binding = (await active_sessions()).get(tid)
         key = self.draft(topic, tid, "write", binding, text, msg.get("message_id"))
+        await self.show_draft(key)
+
+    async def show_draft(self, key):
+        deadline, topic, tid, _, binding, text, mid = self.drafts[key]
         choices = [[(tr("В очередь", "Add to queue"), "enqueue:" + key), (tr("Отмена", "Cancel"), "cancel:" + key)]]
         if binding:
             choices.insert(0, [(tr("⚡ Скорректировать сейчас", "⚡ Steer now"), "steer:" + key)])
         hint = tr("Задача выполняется", "Task in progress") if binding else tr("Доступна очередь", "Ready to queue")
         preview = literal(ui.shorten(safe(text), 160))
-        await self.tg.send(topic, f"**{hint}**   ·   " + tr("10 мин", "10 min") + f"\n\n> {preview}", choices, True)
+        # A lost response can mean Telegram already displayed the card. Both copies
+        # share a single-use draft key. Never repeat dispatch, enqueue or steer.
+        for attempt in range(2):
+            left = deadline - now()
+            if left <= 0 or key not in self.drafts or self.s.dialog(tid)["topic"] != topic:
+                return
+            minutes = (left + 59) // 60
+            body = f"**{hint}**   ·   " + tr(f"{minutes} мин", f"{minutes} min") + f"\n\n> {preview}"
+            try:
+                await self.tg.send(topic, body, choices, True, reply_to=mid)
+                logging.info("Draft controls delivered (attempt %d)", attempt + 1)
+                return
+            except ssl.SSLCertVerificationError:
+                raise
+            except (OSError, http.client.HTTPException, json.JSONDecodeError, ApiError) as exc:
+                if attempt or isinstance(exc, ApiError) and (exc.code or 0) < 500:
+                    raise
+                logging.warning("Draft controls unconfirmed (%s), retrying the same card", type(exc).__name__)
+                await asyncio.sleep(1)
+
+    async def last_draft(self, row):
+        for key, draft in reversed(self.drafts.items()):
+            if draft[0] > now() and draft[1:4] == (row["topic"], row["tid"], "write"):
+                return await self.show_draft(key)
+        await self.tg.send(row["topic"], tr(
+            "Нет активного черновика. Перед повторной отправкой проверьте историю и очередь.",
+            "No active draft. Check history and the queue before resending."), CONTROLS)
 
     async def load_dialog(self, tid, submitted=None):
         """Defer only a lookup that failed before a resume RPC was sent."""
@@ -697,7 +730,7 @@ class Bot:
             if query:
                 await self.tg.call("answerCallbackQuery", callback_query_id=query["id"],
                                    text=self.lock_prompt(), show_alert=True)
-            elif text or self.is_attachment(msg):
+            elif text or msg.get("rich_message") or self.is_attachment(msg):
                 await self.show_lock(topic, unsent=not text.startswith("/"))
             return
         await self.session.run(self.dispatch, query, msg, topic)
@@ -723,6 +756,9 @@ class Bot:
                 await self.inbox.tap(row, query["data"], msg["message_id"])
             elif row or topic in (None, self.home, 1):
                 await self.buttons(topic, row, query.get("data", ""), msg["message_id"])
+        elif msg.get("rich_message") and not msg.get("text"):
+            await self.tg.send(topic, tr("Сообщение не отправлено. Пришлите его обычным текстом без сложного оформления.",
+                                         "Message not sent. Send it as plain text without rich formatting."))
         elif self.is_attachment(msg):
             await self.tg.send(topic, tr("Вложение не отправлено. Пришлите текст в тему диалога.",
                                          "Attachment not sent. Send text in the chat topic."))
@@ -740,6 +776,8 @@ class Bot:
                     hint = tr("Сообщение не отправлено. Откройте диалог и отправьте текст в его тему.\n\n",
                               "Message not sent. Open a chat and send the text in its topic.\n\n")
                 await self.panel(topic, hint + ui.dashboard(self.s, await active_sessions()), HOME)
+            elif command == "/draft":
+                await self.last_draft(row)
             elif await new_dialog.reply(self, row, msg):
                 return
             elif not await self.inbox.text(row, msg):
@@ -750,19 +788,26 @@ class Bot:
         while True:
             try:
                 events = await self.tg.call("getUpdates", offset=self.s.get("offset", 0), timeout=10)
-                for update in events:
-                    if update["update_id"] < self.s.get("offset", 0):
-                        continue
-                    # At-most-once action delivery. Never automatically repeat a prompt after a crash.
-                    self.s.put("offset", update["update_id"] + 1)
-                    await self.handle(update)
                 delay = 1
             except Exception as exc:
                 if isinstance(exc, ApiError) and exc.code in (401, 409):
                     raise
-                logging.warning("Input failed (%s), will retry", type(exc).__name__)
+                logging.warning("Polling failed (%s), will retry", type(exc).__name__)
                 await asyncio.sleep(delay)
                 delay = min(60, delay * 2)
+                continue
+            for update in events:
+                if update["update_id"] < self.s.get("offset", 0):
+                    continue
+                # At-most-once action delivery. Never repeat a prompt after a crash.
+                self.s.put("offset", update["update_id"] + 1)
+                try:
+                    await self.handle(update)
+                except Exception as exc:
+                    if isinstance(exc, ApiError) and exc.code in (401, 409):
+                        raise
+                    kind = "button" if "callback_query" in update else "message"
+                    logging.warning("Handling %s failed (%s), action will not be replayed", kind, type(exc).__name__)
 
 
 async def main():

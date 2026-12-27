@@ -163,6 +163,8 @@ Reload the VS Code window after updating the bridge. To disable the relay, run `
 journalctl --user -u vscodex-telegram-relay.service -n 40 --no-pager
 ```
 
+If the buttons beneath your message are missing, send `/draft` in the same topic to show the latest active draft without submitting it. Drafts expire after ten minutes or on restart. If the network drops a response, the relay retries the preview once. Both copies share one single-use key.
+
 ### Tests
 
 ```bash

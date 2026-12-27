@@ -2,11 +2,17 @@
 import asyncio
 import http.client
 import json
+import logging
 import re
+import ssl
 import time
 
 from settings import SetupError
 from formatting import format_parts, literal, rich_message
+
+
+class ConnectFailed(OSError):
+    """No Telegram request has been written to this connection."""
 
 
 class ApiError(Exception):
@@ -77,8 +83,16 @@ class BotAPI:
         self.next_send = 0
 
     def _post(self, method, data):
-        conn = http.client.HTTPSConnection("api.telegram.org", timeout=45 if method == "getUpdates" else 15)
+        conn = http.client.HTTPSConnection("api.telegram.org", timeout=4)
         try:
+            # Only retry automatically before sending any bytes of the HTTP request.
+            try:
+                conn.connect()
+            except ssl.SSLCertVerificationError:
+                raise
+            except OSError as exc:
+                raise ConnectFailed(type(exc).__name__) from exc
+            conn.sock.settimeout(15 + data.get("timeout", 0) if method == "getUpdates" else 15)
             conn.request("POST", "/bot" + self.token + "/" + method, json.dumps(data).encode(),
                          {"Content-Type": "application/json"})
             result = json.loads(conn.getresponse().read())
@@ -101,6 +115,15 @@ class BotAPI:
         for attempt in range(3):
             try:
                 return await asyncio.to_thread(self._post, method, params)
+            except ConnectFailed as exc:
+                logging.warning("Telegram %s connection failed (%s), attempt %d/3",
+                                method, type(exc.__cause__).__name__, attempt + 1)
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(.25 * (attempt + 1))
+            except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+                logging.warning("Telegram %s request failed (%s)", method, type(exc).__name__)
+                raise
             except ApiError as exc:
                 if exc.code != 429 or attempt == 2:
                     raise

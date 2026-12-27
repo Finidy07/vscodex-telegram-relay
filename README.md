@@ -8,7 +8,7 @@
 
 Follow several Codex sessions from a private Telegram chat. Each VS Code conversation gets its own topic. Send a correction while Codex is working, queue the next task or answer a question from your phone.
 
-The relay runs inside WSL under your Linux account. It uses the Codex extension's bundled app server and Telegram long polling. No public endpoint, Python packages or separate model API key are required. The Telegram interface is in Russian. The [button guide](#controls) gives the English equivalents.
+The relay runs inside WSL under your Linux account. It uses the Codex extension's bundled app server and Telegram long polling. No public endpoint, Python packages or separate model API key are required. Choose English or Russian during setup and switch languages in Telegram at any time.
 
 > [!IMPORTANT]
 > The paired Telegram account can send instructions to the projects accessible through this VS Code profile. New public updates from top-level VS Code sessions across **all projects** are forwarded by default. Use a personal bot and a trusted account. Read [Privacy and retention](#privacy-and-retention) before starting the service.
@@ -47,7 +47,7 @@ cd vscodex-telegram-relay
 /usr/bin/python3 configure.py
 ```
 
-The installer prints a JSON setting for VS Code. Keep it for step 4. The wizard checks the token, private topics and webhook status. Send **the exact one-time `/start …` command** shown in the terminal to your bot within three minutes. Verify the bot username and numeric Telegram user ID in the terminal, then enter `y`. This discovers your ID without involving another bot.
+The installer prints a JSON setting for VS Code. Keep it for step 4. Choose `1` for English (the default) or `2` for Russian. The wizard checks the token, private topics and webhook status. Send **the exact one-time `/start …` command** shown in the terminal to your bot within three minutes. Verify the bot username and numeric Telegram user ID in the terminal, then enter `y`. This discovers your ID without involving another bot.
 
 ### 4. Connect the editor and start the relay
 
@@ -61,22 +61,26 @@ systemctl --user enable --now vscodex-telegram-relay.service
 systemctl --user status vscodex-telegram-relay.service --no-pager
 ```
 
-Look for `active (running)` and a **Codex · Управление и лимиты** topic in Telegram. Send `/menu`, open **Диалоги**, select a conversation and tap **История**. This checks access to saved messages without starting a model turn. The service starts with your WSL user manager. Live controls require a running VS Code window.
+Look for `active (running)` and a **Codex · Controls and limits** topic in Telegram. Send `/menu`, open **Chats**, select a conversation and tap **History**. This checks access to saved messages without starting a model turn. The service starts with your WSL user manager. Live controls require a running VS Code window.
 
 ## Controls
 
+Use `/start` or `/language` to switch between English and Russian. You can also open **Settings** → **Language**. The choice is saved for this bot and owner, including after a service restart. It changes the bot interface, while your messages and Codex output keep their original language.
+
 | Telegram button | What happens |
 | --- | --- |
-| **Диалоги** · **В работе** | Browse saved or currently active conversations. Each topic shows the dialog name above progress and answers. |
-| **Скорректировать сейчас** | Send your draft to the current turn. If that turn has changed, the correction is rejected. The first reply to a matched correction uses a regular notification. |
-| **В очередь** · **Очередь** | Queue the next message once or inspect pending messages. The relay attempts to load an unloaded conversation in a matching editor window. |
-| **Загрузить в Codex** | Resume a saved conversation in the same project. Pending tasks may start. No duplicate prompt is submitted. |
-| **Ответить** · **Свой ответ** | Answer questions using a suggested option or free text. Confirm before sending. Sensitive fields and command approvals stay in VS Code. |
-| **Новый диалог** | From a topic known to the editor, choose a model and reasoning effort. Ultra appears for supporting models. Use Telegram's Reply on the prompt, then **Создать и запустить**. New threads start read-only with approvals on request. |
-| **История** · **Остановить задачу** | Show up to three recent messages or confirm interruption of the current turn. |
-| **Лимиты** · **Настройки** · **Тишина** | Check remaining capacity and reset times, toggle forwarding and quota alerts or mute one topic. |
+| **Chats** · **Active** | Browse saved or currently active conversations. Each topic shows the dialog name above progress and answers. |
+| **Controls** | Open a topic’s actions. Use **Home** to return to the dashboard. |
+| **Steer now** | Send your draft to the current turn. If that turn has changed, the correction is rejected. The first reply to a matched correction uses a regular notification. |
+| **Add to queue** · **Queue** | Queue the next message once or inspect pending messages. The relay attempts to load an unloaded conversation in a matching editor window. |
+| **Load in Codex** | Resume a saved conversation in the same project. Pending tasks may start. No duplicate prompt is submitted. |
+| **Reply** · **Write a reply** | Answer questions using a suggested option or free text. Tap **Send reply** to confirm. If the task is disconnected, **Add to queue** submits the reply as the next message. Sensitive fields and command approvals stay in VS Code. |
+| **New chat** | From a topic known to the editor, choose a model and reasoning effort. Ultra appears for supporting models. Tap Telegram’s **Reply** on the prompt and enter your task. Review **Model** and **Effort**, then tap **Create and start**. New threads start read-only with approvals on request. |
+| **History** · **Stop task** | View up to three recent messages or interrupt the current turn with **Yes, stop**. |
+| **Limits** · **Settings** | Check remaining capacity and reset times. Toggle **Answers and progress** or **Limit changes**. |
+| **Mute** · **Unmute** | Pause or resume delivery for a single topic. |
 
-Typing creates a draft for ten minutes. Sending requires a button press. Quotas are sampled every minute, with crossed percentage points grouped into one alert. Monitoring and history reads do not initiate model turns. Explicit tasks, accepted corrections and resumed queued work can consume quota.
+Typing creates a draft for ten minutes. Tap **Steer now**, **Add to queue** or **Cancel**. Quotas are sampled every minute, with crossed percentage points grouped into one alert. Monitoring and history reads do not initiate model turns. Explicit tasks, accepted corrections and resumed queued work can consume quota.
 
 If VS Code has just started, open any Codex conversation in the matching project. For a queued message the relay waits up to ten minutes for the editor to become available. Every five seconds it checks that the same messages are still queued. A queue change, ambiguous window or unconfirmed resume stops the retry. It never submits the prompt again.
 
@@ -120,7 +124,7 @@ Reload the VS Code window after updating the bridge. To disable the relay, run `
 | No topics or HTTP 403 | Enable private topics, unblock the bot, send `/start` and check the pairing. |
 | HTTP 401 or 409 | Check the token or stop competing pollers. Check for a webhook before retrying. |
 | No live controls | Verify the printed executable path and reload VS Code. Open one conversation in the target project. If several windows match, select the intended conversation in the editor. |
-| Unconfirmed delivery | Inspect **История** and **Очередь** before resending. |
+| Unconfirmed delivery | Inspect **History** and **Queue** before resending. |
 
 ```bash
 journalctl --user -u vscodex-telegram-relay.service -n 40 --no-pager

@@ -7,6 +7,7 @@ import time
 
 from codex_link import STATE, active_sessions, live_action, request, Rejected
 from formatting import literal
+from i18n import tr
 from storage import safe
 from ui import shorten, CONTROLS
 
@@ -14,6 +15,14 @@ OPEN = "<send_user_message_question_reply>"
 CLOSE = "</send_user_message_question_reply>"
 STALE = "Вопрос уже закрыт или задача сменилась. Ответ не отправлен."
 UNKNOWN = "Нет подтверждения доставки. Проверьте диалог в VS Code перед повтором."
+
+
+def stale():
+    return tr(STALE, "The question has closed or the task has changed. Your reply wasn’t sent.")
+
+
+def unknown():
+    return tr(UNKNOWN, "Delivery wasn’t confirmed. Check the chat in VS Code before trying again.")
 
 
 def encoded(obj):
@@ -66,22 +75,25 @@ class Card:
     def format(self):
         step = len(self.answers)
         prefix = f"q:{self.key}:{step}:"
-        title = "🟠 **Codex ждёт ответа**" if self.blocking else "🟠 **Вопрос от Codex**"
         if step == len(self.questions):
-            lines = ["**Проверить ответ**"]
+            lines = [tr("**Проверить ответ**", "**Review your reply**")]
             for q, answer in zip(self.questions, self.answers):
                 lines.extend(["", literal(shorten(safe(q["title"]), 180)),
                               "> " + literal(shorten(safe(answer), 320))])
             if self.binding:
-                button = "Отправить ответ"
+                button = tr("Отправить ответ", "Send reply")
             else:
-                button = "Отправить в очередь"
-                lines += ["", "Нет связи с активной задачей. Ответ пойдёт следующим сообщением."]
-            return "\n".join(lines), [[(button, prefix + "send")], [("Изменить", prefix + "reset"),
-                                                                   ("Отмена", prefix + "cancel")]]
+                button = tr("Отправить в очередь", "Add to queue")
+                lines += ["", tr("Нет связи с активной задачей. Ответ пойдёт следующим сообщением.",
+                                 "No connection to an active task. Your reply will be queued as the next message.")]
+            return "\n".join(lines), [
+                [(button, prefix + "send")],
+                [(tr("Изменить", "Edit"), prefix + "reset"), (tr("Отмена", "Cancel"), prefix + "cancel")]]
         q = self.questions[step]
+        title = (tr("🟠 **Codex ждёт ответа**", "🟠 **Codex is waiting for your reply**") if self.blocking
+                 else tr("🟠 **Вопрос от Codex**", "🟠 **Question from Codex**"))
         if len(self.questions) > 1:
-            title += f"   ·   {step + 1} из {len(self.questions)}"
+            title += f"   ·   {step + 1} {tr('из', 'of')} {len(self.questions)}"
         lines = [title, "", literal(safe(q["title"]))]
         rows = []
         for i, option in enumerate(q.get("options") or []):
@@ -93,9 +105,9 @@ class Card:
                     lines.append(literal(safe(desc)))
             rows.append([(f"{i+1}.  " + shorten(value, 38), prefix + str(i))])
         if q.get("free", True):
-            rows.append([("✎ Свой ответ", prefix + "text")])
+            rows.append([(tr("✎ Свой ответ", "✎ Write a reply"), prefix + "text")])
         if step:
-            rows.append([("‹ Сначала", prefix + "reset")])
+            rows.append([(tr("‹ Сначала", "‹ Start over"), prefix + "reset")])
         return "\n".join(lines), rows
 
     async def deliver(self, bot):
@@ -104,28 +116,30 @@ class Card:
             packet = {"op": "answer", "key": self.rpc, "threadId": self.tid, "turnId": self.turn,
                       "answers": {q["id"]: answer for q, answer in zip(self.questions, self.answers)}}
             result = await request(self.binding[0], packet)
-            return "✓ Ответ передан в Codex." if result.get("ok") else STALE
+            return tr("✓ Ответ передан в Codex.", "✓ Reply sent to Codex.") if result.get("ok") else stale()
         turns = (await codex.turns(self.tid))["data"]
         if not turns or turns[0]["id"] != self.turn or not pending(turns[0], self.questions):
-            return STALE
+            return stale()
         current = (await active_sessions()).get(self.tid)
         if current != self.binding:
-            return STALE
+            return stale()
         if not self.binding:
             # This route is offered only by a separate, explicitly labelled queue button.
+            # This text goes to the model. Changing UI language must not change its input.
             text = "\n".join(f"Ответ на вопрос «{q['title']}» — {a}"
                              for q, a in zip(self.questions, self.answers))
             submitted = await codex.enqueue(self.tid, text)
-            return "✓ Ответ добавлен в очередь. " + await bot.load_dialog(self.tid, submitted)
+            return tr("✓ Ответ добавлен в очередь. ", "✓ Reply queued. ") + await bot.load_dialog(self.tid, submitted)
         live = await request(self.binding[0], {"op": "async-id", "threadId": self.tid,
                                                "turnId": self.turn, "questions": self.questions})
         if not live.get("ok") or not live.get("id"):
-            return STALE
+            return stale()
         reply = structured_reply(live["id"], self.questions, self.answers)
         if len(reply) > 4096:
-            return "Ответ слишком длинный. Ответьте в VS Code."
+            return tr("Ответ слишком длинный. Ответьте в VS Code.", "Reply too long. Please reply in VS Code.")
         status = await live_action(self.binding, "steer", self.tid, reply)
-        return {"ok": "✓ Codex принял ответ.", "timeout": UNKNOWN}.get(status, STALE)
+        return {"ok": tr("✓ Codex принял ответ.", "✓ Codex accepted your reply."),
+                "timeout": unknown()}.get(status, stale())
 
 
 class Inbox:
@@ -192,7 +206,8 @@ class Inbox:
         topic = row["topic"]
         if (not card or card.expires <= time.time() or row["tid"] != card.tid or card.topic != topic
                 or card.mid != mid or str(len(card.answers)) != step):
-            await self.bot.tg.send(topic, "Эта кнопка устарела. Проверьте последний вопрос.", CONTROLS, True)
+            await self.bot.tg.send(topic, tr("Эта кнопка устарела. Проверьте последний вопрос.",
+                                             "This button has expired. Check the latest question."), CONTROLS, True)
             return
         if op == "reset":
             self.cards.pop(key, None)
@@ -202,7 +217,8 @@ class Inbox:
         elif op == "cancel":
             self.cards.pop(key, None)
             self.typing.pop(topic, None)
-            await self.bot.tg.panel(topic, "**Ответ отменён**\n\nМожно ответить в VS Code.", CONTROLS, mid)
+            await self.bot.tg.panel(topic, tr("**Ответ отменён**\n\nМожно ответить в VS Code.",
+                                              "**Reply canceled**\n\nYou can reply in VS Code."), CONTROLS, mid)
             return
         elif len(card.answers) == len(card.questions):
             if op != "send":
@@ -211,7 +227,7 @@ class Inbox:
             try:
                 result = await card.deliver(self.bot)
             except (OSError, Rejected, ValueError, KeyError):
-                result = UNKNOWN
+                result = unknown()
             summary = "\n\n".join(literal(shorten(safe(q["title"]), 180)) + "\n> " + literal(shorten(safe(a), 320))
                                      for q, a in zip(card.questions, card.answers))
             await self.bot.tg.panel(topic, "**" + result + "**\n\n" + summary, CONTROLS, card.mid)
@@ -221,8 +237,11 @@ class Inbox:
             opts = q.get("options") or []
             if op == "text" and q.get("free", True):
                 self.typing[topic] = (key, time.time() + 600)
-                await self.bot.tg.send(topic, "**Свой ответ**\n\nПришлите текст в эту тему в течение 10 минут. "
-                                      "Перед отправкой в Codex вы сможете его проверить.", quiet=True)
+                prompt = tr("**Свой ответ**\n\nПришлите текст в эту тему в течение 10 минут. "
+                            "Перед отправкой в Codex вы сможете его проверить.",
+                            "**Write a reply**\n\nSend your text in this topic within 10 minutes. "
+                            "You can review it before sending it to Codex.")
+                await self.bot.tg.send(topic, prompt, quiet=True)
                 return
             if not op.isdecimal() or int(op) >= len(opts):
                 return
@@ -244,7 +263,8 @@ class Inbox:
         step = len(card.answers)
         if (step >= len(card.questions) or not card.questions[step].get("free", True)
                 or msg["date"] < time.time() - 600 or not msg["text"].strip()):
-            await self.bot.tg.send(topic, "Выберите вариант под вопросом.", quiet=True)
+            await self.bot.tg.send(topic, tr("Выберите вариант под вопросом.",
+                                             "Choose an option below the question."), quiet=True)
             return True
         card.answers.append(msg["text"].strip())
         await self.edit(card)

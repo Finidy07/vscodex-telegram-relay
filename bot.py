@@ -11,6 +11,8 @@ import time
 
 from codex_link import STATE, Observer, Rejected, active_sessions, live_action, ensure_loaded
 import limits
+import i18n
+from i18n import tr
 from storage import PAGE_SIZE, Store, name, safe, visible, public_items, fingerprint, after_steer
 from formatting import literal
 import ui
@@ -32,6 +34,7 @@ def now():
 class Bot:
     def __init__(self, tg, codex, store):
         self.tg, self.codex, self.s = tg, codex, store
+        self.select_language(store.get("language", "ru"))
         self.drafts = {}
         self.new_prompts = {}
         self.topic_lock = asyncio.Lock()
@@ -115,15 +118,41 @@ class Bot:
         mid = await self.tg.panel(topic, text, rows, previous)
         self.s.put(key, mid)
 
+    @staticmethod
+    def select_language(code):
+        i18n.set_language(code)
+        ui.refresh_buttons()
+
+    @staticmethod
+    def control_title():
+        return tr("Codex · Управление и лимиты", "Codex · Controls and limits")
+
+    async def language_menu(self, topic, source=None):
+        await self.panel(topic, "🌐 **English / Русский**\n\nChoose your language · Выберите язык",
+                         [[("English", "language:en"), ("Русский", "language:ru")]], source)
+
+    async def sync_control_title(self):
+        title = self.control_title()
+        if self.home and self.s.get("control_title") != title:
+            try:
+                await self.tg.rename(self.home, title)
+                self.s.put("control_title", title)
+            except (ApiError, OSError):
+                logging.warning("Could not rename the control topic")
+
     async def setup(self):
         self.home = self.s.get("control")
         if not self.home:
-            self.home = await self.tg.topic("Codex · Управление и лимиты")
+            self.home = await self.tg.topic(self.control_title())
             self.s.put("control", self.home)
+            self.s.put("control_title", self.control_title())
+        await self.sync_control_title()
         await self.scan(initial=True)
-        if not self.s.get("panel_v2"):
+        if not self.s.get("language"):
+            await self.language_menu(self.home)
+        elif self.s.get("panel_language") != i18n.language():
             await self.panel(self.home, ui.dashboard(self.s, await active_sessions()), HOME)
-            self.s.put("panel_v2", True)
+            self.s.put("panel_language", i18n.language())
         logging.info("Telegram ready. Private topics enabled. Observer online.")
 
     def index(self, data):
@@ -219,7 +248,7 @@ class Bot:
                         buttons = None if quiet else CONTROLS
                         if item.get("phase") == "final_answer" and body.rstrip().endswith("?"):
                             body = body.replace("**✅ Ответ**", "🟠 **Вопрос от Codex**", 1)
-                            buttons = [[("✎ Ответить", "reply"), ("☰ Управление", "controls")]]
+                            buttons = [[(tr("✎ Ответить", "✎ Reply"), "reply"), (tr("☰ Управление", "☰ Controls"), "controls")]]
                         topic, mid = await self.post(tid, ui.dialog_message(row, body), buttons,
                                                      quiet=quiet, reply=reply)
                         if type(mid) is int:
@@ -237,7 +266,7 @@ class Bot:
                 await self.tg.send(self.home, "\n\n".join(changes), PANEL)
             self.s.put("quota", state)
             self.s.put("quota_at", now())
-            return "**Лимиты Codex**   ·   " + ui.clock(now()) + "\n\n" + limits.bars(state)
+            return tr("**Лимиты Codex**   ·   ", "**Codex limits**   ·   ") + ui.clock(now()) + "\n\n" + limits.bars(state)
 
     async def periodic(self, op, seconds):
         while True:
@@ -265,14 +294,14 @@ class Bot:
             rows.append([(mark + "  " + ui.label(d, 40), ui.destination(d))])
         nav = []
         if offset:
-            nav.append(("‹ Назад", f"dialogs:{max(0,offset-PAGE_SIZE)}"))
+            nav.append((tr("‹ Назад", "‹ Back"), f"dialogs:{max(0,offset-PAGE_SIZE)}"))
         if len(dialogs) > PAGE_SIZE:
-            nav.append(("Ещё ›", f"dialogs:{offset+PAGE_SIZE}"))
+            nav.append((tr("Ещё ›", "More ›"), f"dialogs:{offset+PAGE_SIZE}"))
         if nav:
             rows.append(nav)
-        title = f"**Диалоги**   ·   {offset // PAGE_SIZE + 1}"
-        info = ("↗  Открыть тему     ＋  Создать тему" if dialogs else "Нет доступных диалогов.")
-        await self.panel(topic, title + "\n\n" + info, rows + [[("‹ Главная", "menu")]], source)
+        title = tr("**Диалоги**", "**Chats**") + f"   ·   {offset // PAGE_SIZE + 1}"
+        info = (tr("↗  Открыть тему     ＋  Создать тему", "↗  Open topic     ＋  Create topic") if dialogs else tr("Нет доступных диалогов.", "No chats available."))
+        await self.panel(topic, title + "\n\n" + info, rows + [[(tr("‹ Главная", "‹ Home"), "menu")]], source)
 
     def draft(self, topic, tid, action, binding, text="", mid=None):
         self.drafts = {k: v for k, v in self.drafts.items() if v[0] > now()}
@@ -284,16 +313,16 @@ class Bot:
         topic, tid = row["topic"], row["tid"]
         text = msg["text"].strip()
         if not text or len(text) > 4096 or msg["date"] < now() - LIFETIME:
-            await self.tg.send(topic, "Пришлите свежее сообщение от 1 до 4096 символов.", PANEL)
+            await self.tg.send(topic, tr("Пришлите свежее сообщение от 1 до 4096 символов.", "Send a new message of 1 to 4096 characters."), PANEL)
             return
         binding = (await active_sessions()).get(tid)
         key = self.draft(topic, tid, "write", binding, text, msg.get("message_id"))
-        choices = [[("В очередь", "enqueue:" + key), ("Отмена", "cancel:" + key)]]
+        choices = [[(tr("В очередь", "Add to queue"), "enqueue:" + key), (tr("Отмена", "Cancel"), "cancel:" + key)]]
         if binding:
-            choices.insert(0, [("⚡ Скорректировать сейчас", "steer:" + key)])
-        hint = "Задача выполняется" if binding else "Доступна очередь"
+            choices.insert(0, [(tr("⚡ Скорректировать сейчас", "⚡ Steer now"), "steer:" + key)])
+        hint = tr("Задача выполняется", "Task in progress") if binding else tr("Доступна очередь", "Ready to queue")
         preview = literal(ui.shorten(safe(text), 160))
-        await self.tg.send(topic, f"**{hint}**   ·   10 мин\n\n> {preview}", choices, True)
+        await self.tg.send(topic, f"**{hint}**   ·   " + tr("10 мин", "10 min") + f"\n\n> {preview}", choices, True)
 
     async def load_dialog(self, tid, submitted=None):
         """Defer only a lookup that failed before a resume RPC was sent."""
@@ -336,20 +365,20 @@ class Bot:
     async def apply(self, topic, tid, op, key):
         draft = self.drafts.get(key)
         if not draft or draft[1:3] != (topic, tid) or draft[0] < now():
-            return "Кнопка устарела. Пришлите сообщение заново."
+            return tr("Кнопка устарела. Пришлите сообщение заново.", "This button has expired. Send the message again.")
         _, _, _, kind, binding, text, mid = draft
         if op == "cancel":
             self.drafts.pop(key)
-            return "Отменено."
+            return tr("Отменено.", "Cancelled.")
         if kind == "write" and op in ("enqueue", "steer"):
             if op == "steer" and not binding:
-                return "Нет привязки к текущей задаче. В очередь ничего не отправлено."
+                return tr("Нет привязки к текущей задаче. В очередь ничего не отправлено.", "No active task is linked. Nothing was queued.")
         elif kind != op or op != "stop":
-            return "Неверная кнопка."
+            return tr("Неверная кнопка.", "Invalid button.")
         self.drafts.pop(key)
         if op == "enqueue":
             submitted = await self.codex.enqueue(tid, text)
-            return "🕓 Добавлено в очередь. " + await self.load_dialog(tid, submitted)
+            return tr("🕓 Добавлено в очередь. ", "🕓 Added to queue. ") + await self.load_dialog(tid, submitted)
         if op == "steer":
             # Install the marker before the RPC. A reply can arrive before its acknowledgement.
             previous = self.s.get("follow:" + tid)
@@ -361,14 +390,22 @@ class Bot:
             if self.s.get("follow:" + tid) == marker:
                 self.s.put("follow:" + tid, previous)
         if result == "ok":
-            return "⚡ Codex принял корректировку." if op == "steer" else "⏹ Codex принял запрос остановки."
+            return tr("⚡ Codex принял корректировку.", "⚡ Codex accepted your correction.") if op == "steer" else tr("⏹ Codex принял запрос остановки.", "⏹ Codex accepted your stop request.")
         if result == "timeout":
-            return "Нет подтверждения от VS Code. Проверьте диалог перед повтором. Очередь не менялась."
-        return "Текущая задача сменилась или недоступна. В очередь ничего не отправлено."
+            return tr("Нет подтверждения от VS Code. Проверьте диалог перед повтором. Очередь не менялась.", "No confirmation from VS Code. Check the chat before retrying. The queue is unchanged.")
+        return tr("Текущая задача сменилась или недоступна. В очередь ничего не отправлено.", "The task changed or is unavailable. Nothing was queued.")
 
     async def buttons(self, topic, row, data, source=None):
         op, _, arg = data.partition(":")
-        if op == "menu":
+        if op == "language" and not arg:
+            await self.language_menu(topic, source)
+        elif op == "language" and arg in ("en", "ru"):
+            self.s.put("language", arg)
+            self.select_language(arg)
+            await self.sync_control_title()
+            await self.panel(topic, ui.dashboard(self.s, await active_sessions()), HOME, source)
+            self.s.put("panel_language", arg)
+        elif op == "menu":
             await self.panel(topic, ui.dashboard(self.s, await active_sessions()), HOME, source)
         elif op == "dialogs" and arg.isdecimal():
             await self.dialogs(topic, int(arg), source)
@@ -379,11 +416,11 @@ class Bot:
                 d = self.s.dialog(key)
                 if d:
                     rows.append([("🟢  " + ui.label(d, 40), ui.destination(d))])
-            text = "**В работе**" + (f"   ·   {len(rows)}" if rows else "\n\nАктивных задач пока не видно.")
-            await self.panel(topic, text, rows + [[("Обновить", "active"), ("‹ Главная", "menu")]], source)
+            text = tr("**В работе**", "**Active**") + (f"   ·   {len(rows)}" if rows else tr("\n\nАктивных задач пока не видно.", "\n\nNo active tasks found."))
+            await self.panel(topic, text, rows + [[(tr("Обновить", "Refresh"), "active"), (tr("‹ Главная", "‹ Home"), "menu")]], source)
         elif op == "limits":
             snapshot = await self.quota()
-            await self.panel(topic, snapshot, [[("Обновить", "limits"), ("‹ Главная", "menu")]], source)
+            await self.panel(topic, snapshot, [[(tr("Обновить", "Refresh"), "limits"), (tr("‹ Главная", "‹ Home"), "menu")]], source)
         elif op in ("settings", "relay", "alerts"):
             if op != "settings":
                 self.s.put(op, not self.s.get(op, True))
@@ -395,8 +432,8 @@ class Bot:
                 target, mid = await self.post(d["tid"], *ui.controls(d, active))
                 self.s.put("panel:" + str(target), mid)
                 if topic in (None, self.home) or self.s.find(topic=topic):
-                    await self.panel(topic, "**Тема открыта**\n\n" + literal(ui.label(d)),
-                                     [[("Перейти в тему ↗", f"topic:{target}")]] + PANEL, source)
+                    await self.panel(topic, tr("**Тема открыта**\n\n", "**Topic opened**\n\n") + literal(ui.label(d)),
+                                     [[(tr("Перейти в тему ↗", "Open topic ↗"), f"topic:{target}")]] + PANEL, source)
         elif row:
             tid = row["tid"]
             if op in ("controls", "mute"):
@@ -405,8 +442,9 @@ class Bot:
                 d = self.s.dialog(tid)
                 await self.panel(topic, *ui.controls(d, tid in await active_sessions()), source)
             elif op == "reply":
-                await self.tg.send(topic, "**Ответ для Codex**\n\nНапишите сообщение в эту тему и "
-                                   "выберите способ отправки.", quiet=True)
+                await self.tg.send(topic, tr(
+                    "**Ответ для Codex**\n\nНапишите сообщение в эту тему и выберите способ отправки.",
+                    "**Reply to Codex**\n\nEnter your message in this topic and choose how to send it."), quiet=True)
             elif op == "load":
                 await self.tg.send(topic, await self.load_dialog(tid), CONTROLS)
             elif op == "history":
@@ -416,16 +454,16 @@ class Bot:
             elif op == "queue":
                 queued = await self.codex.queued(tid)
                 lines = [literal(safe(" ".join(i.get("text", "") for i in q["input"]))[:150]) for q in queued[:8]]
-                await self.tg.send(topic, f"**В очереди**   ·   {len(queued)}" + "".join("\n• " + l for l in lines),
+                await self.tg.send(topic, tr("**В очереди**", "**Queued**") + f"   ·   {len(queued)}" + "".join("\n• " + l for l in lines),
                                    CONTROLS)
             elif op == "stop" and not arg:
                 binding = (await active_sessions()).get(tid)
                 if not binding:
-                    await self.tg.send(topic, "Активная задача не найдена.", PANEL)
+                    await self.tg.send(topic, tr("Активная задача не найдена.", "No active task found."), PANEL)
                     return
                 key = self.draft(topic, tid, "stop", binding)
-                await self.tg.send(topic, "Остановить текущую задачу в этом диалоге?",
-                                   [[("Да, остановить", "stop:" + key), ("Отмена", "cancel:" + key)]])
+                await self.tg.send(topic, tr("Остановить текущую задачу в этом диалоге?", "Stop the current task in this chat?"),
+                                   [[(tr("Да, остановить", "Yes, stop"), "stop:" + key), (tr("Отмена", "Cancel"), "cancel:" + key)]])
             elif op == "new":
                 await new_dialog.begin(self, row)
             elif op == "pick":
@@ -434,10 +472,10 @@ class Bot:
                 try:
                     result = await self.apply(topic, tid, op, arg)
                 except Rejected:
-                    result = "Codex отклонил запрос. Проверьте диалог в VS Code."
+                    result = tr("Codex отклонил запрос. Проверьте диалог в VS Code.", "Codex rejected the request. Check the chat in VS Code.")
                 except (OSError, ValueError, KeyError):
-                    result = "Нет подтверждения доставки. Проверьте диалог в VS Code перед повтором."
-                await self.tg.send(topic, result, [[("☰ Управление", "controls")]], True)
+                    result = tr("Нет подтверждения доставки. Проверьте диалог в VS Code перед повтором.", "Delivery unconfirmed. Check the chat in VS Code before retrying.")
+                await self.tg.send(topic, result, [[(tr("☰ Управление", "☰ Controls"), "controls")]], True)
 
     async def handle(self, update):
         if not authorized(update, self.tg.owner, self.tg.bot_id):
@@ -461,7 +499,10 @@ class Bot:
         elif msg.get("text"):
             if topic not in (None, self.home, 1) and not row:
                 return
-            if not row or msg["text"].split("@")[0].strip() in ("/start", "/menu"):
+            command = msg["text"].split("@")[0].strip()
+            if command in ("/start", "/language"):
+                await self.language_menu(topic)
+            elif not row or command == "/menu":
                 await self.panel(topic, ui.dashboard(self.s, await active_sessions()), HOME)
             elif await new_dialog.reply(self, row, msg):
                 return

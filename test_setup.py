@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import configure
+import i18n
 import settings
 from storage import Store
 from telegram_api import BotAPI, Telegram, keyboard
@@ -23,10 +24,16 @@ def message(text, user, chat_type="private", **extra):
 
 class Setup(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.addCleanup(i18n.set_language, i18n.language())
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         folder = self.home / "config"
         self.enterContext(patch.multiple(settings, STATE=self.home / "state", CONFIG=folder,
             TOKEN=folder / "bot.token", CONFIG_FILE=folder / "config.toml"))
+
+    def test_interactive_language_choice(self):
+        for value, expected in (("", "en"), ("1", "en"), ("EN", "en"), ("ru", "ru"), ("2", "ru")):
+            with patch("builtins.input", side_effect=["invalid", value]), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(configure.choose_language(), expected)
 
     async def test_only_exact_private_challenge(self):
         api = BotAPI(None)
@@ -51,13 +58,14 @@ class Setup(unittest.IsolatedAsyncioTestCase):
             return [message("/start code", user)]
 
         out = io.StringIO()
-        with patch("configure.getpass.getpass", return_value=value), patch("builtins.input", return_value="y"), \
+        with patch("configure.getpass.getpass", return_value=value), patch("builtins.input", side_effect=["en","y"]), \
                 patch("configure.secrets.token_urlsafe", return_value="code"), \
                 patch.object(BotAPI, "call", AsyncMock(side_effect=call)), contextlib.redirect_stdout(out):
             await configure.configure()
         state = Store(settings.load().database)
         self.addCleanup(state.db.close)
         self.assertEqual(state.get("offset"), user + 1)
+        self.assertEqual(state.get("language"), "en")
         self.assertNotIn(value, out.getvalue())
         self.assertEqual(settings.load(), settings.Settings(user, 8))
         self.assertEqual(settings.private_read(settings.TOKEN), value)

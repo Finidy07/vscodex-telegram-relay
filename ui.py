@@ -1,12 +1,24 @@
 """Private Telegram views. Callback data uses local IDs, never dialog text."""
 from datetime import datetime
 from formatting import literal
+from i18n import tr
 import limits
 
-HOME = [[("Диалоги", "dialogs:0"), ("⚡ В работе", "active")],
-        [("◫ Лимиты", "limits"), ("⚙ Настройки", "settings")]]
-PANEL = [[("Диалоги", "dialogs:0"), ("⌂ Главная", "menu")]]
-CONTROLS = [[("☰ Управление", "controls"), ("История", "history")]]
+HOME = []
+PANEL = []
+CONTROLS = []
+
+
+def refresh_buttons():
+    """Keep references imported by the bot and its handlers valid."""
+    dialogs = (tr("Диалоги", "Chats"), "dialogs:0")
+    HOME[:] = [[dialogs, (tr("⚡ В работе", "⚡ Active"), "active")],
+               [(tr("◫ Лимиты", "◫ Limits"), "limits"), (tr("⚙ Настройки", "⚙ Settings"), "settings")]]
+    PANEL[:] = [[dialogs, (tr("⌂ Главная", "⌂ Home"), "menu")]]
+    CONTROLS[:] = [[(tr("☰ Управление", "☰ Controls"), "controls"), (tr("История", "History"), "history")]]
+
+
+refresh_buttons()
 
 
 def shorten(text, width):
@@ -29,45 +41,57 @@ def clock(ts):
 def dashboard(s, active):
     topics = s.recent(bound=True)
     lines = ["**Codex**   ·   VS Code  /  WSL", "",
-             f"Темы   **{len(topics)} из {s.max_topics}**"]
+             tr("Темы   **{} из {}**", "Topics   **{} of {}**").format(len(topics), s.max_topics)]
     if active:
-        lines[-1] += f"      В работе   **{len(active)}**"
+        lines[-1] += tr("      В работе   **{}**", "      Active   **{}**").format(len(active))
     if topics:
         lines.append("")
         for row in topics:
             mark = "🟢" if row["tid"] in active else "🔕" if row["muted"] else "▫️"
             lines.append(mark + "  " + literal(label(row, 43)))
     else:
-        lines.append("Выберите диалог, чтобы открыть его в Telegram.")
+        lines.append(tr("Выберите диалог, чтобы открыть его в Telegram.", "Select a chat to open it in Telegram."))
     if state := s.get("quota"):
         lines += ["", limits.bars(state, compact=True)]
         if ts := s.get("quota_at"):
-            lines.append("Обновлено в " + clock(ts))
+            lines.append(tr("Обновлено в ", "Updated at ") + clock(ts))
     return "\n".join(lines)
 
 
 def settings(s):
     def flag(k):
         return "🟢" if s.get(k, True) else "⚪"
-    return ("**Настройки**\n\nНажмите на переключатель, чтобы изменить уведомления.\n\n"
-            f"В Telegram остаются **{s.max_topics} последних тем**. "
-            "Когда появится следующая, бот удалит самую старую вместе с сообщениями. "
-            "Переписка в VS Code сохранится.",
-            [[(flag("relay") + " Ответы и ход работы", "relay")],
-             [(flag("alerts") + " Изменения лимитов", "alerts")],
-             [("‹ Главная", "menu")]])
+    text = tr(
+        "**Настройки**\n\nНажмите на переключатель, чтобы изменить уведомления.\n\n"
+        "В Telegram остаются **{} последних тем**. "
+        "Когда появится следующая, бот удалит самую старую вместе с сообщениями. "
+        "Переписка в VS Code сохранится.",
+        "**Settings**\n\nTap a toggle to change notifications.\n\n"
+        "Telegram keeps the **{} most recent topics**. When a new topic opens, the bot deletes "
+        "the oldest topic and its messages. Your chats stay in VS Code.")
+    return (text.format(s.max_topics),
+            [[(flag("relay") + tr(" Ответы и ход работы", " Answers and progress"), "relay")],
+             [(flag("alerts") + tr(" Изменения лимитов", " Limit changes"), "alerts")],
+             [(tr("🌐 Язык", "🌐 Language"), "language")],
+             [(tr("‹ Главная", "‹ Home"), "menu")]])
 
 
 def controls(row, active):
-    hint = ("🟢 Задача выполняется\n\nОтправьте уточнение и нажмите **Скорректировать сейчас**."
-            if active else "Нажмите **В очередь** после ввода текста. Бот загрузит диалог в открытом проекте VS Code. "
-            "Если в очереди уже есть сообщения, загрузка запустит их обработку.")
-    rows = [[("История", "history"), ("Очередь", "queue")],
-            [("＋ Новый диалог", "new"), ("🔔 Включить" if row["muted"] else "🔕 Тишина", "mute")]]
     if active:
-        rows.append([("Остановить задачу", "stop")])
+        hint = tr("🟢 Задача выполняется\n\nОтправьте уточнение и нажмите **Скорректировать сейчас**.",
+                  "🟢 Task in progress\n\nSend a correction and tap **Steer now**.")
     else:
-        rows.append([("↥ Загрузить в Codex", "load")])
+        hint = tr("Нажмите **В очередь** после ввода текста. Бот загрузит диалог в открытом проекте VS Code. "
+                  "Если в очереди уже есть сообщения, загрузка запустит их обработку.",
+                  "Enter your message and tap **Add to queue**. The bot will load the chat in the open "
+                  "VS Code project. Loading the chat starts processing any messages already in the queue.")
+    mute = tr("🔔 Включить", "🔔 Unmute") if row["muted"] else tr("🔕 Тишина", "🔕 Mute")
+    rows = [[(tr("История", "History"), "history"), (tr("Очередь", "Queue"), "queue")],
+            [(tr("＋ Новый диалог", "＋ New chat"), "new"), (mute, "mute")]]
+    if active:
+        rows.append([(tr("Остановить задачу", "Stop task"), "stop")])
+    else:
+        rows.append([(tr("↥ Загрузить в Codex", "↥ Load in Codex"), "load")])
     return "**" + literal(label(row)) + "**\n\n" + hint, rows + PANEL
 
 
@@ -76,30 +100,53 @@ def destination(row):
 
 
 def load_status(state, waiting=False):
-    return {
-        "resumed": "Диалог загружен в Codex.",
-        "active": "Задача выполняется.",
-        "idle": "Диалог уже загружен в Codex.",
-        "cold": "После запуска адаптер ещё не видит проект. Откройте любой диалог Codex этого проекта в VS Code.",
-        "project": "Откройте любой диалог Codex из нужного проекта в VS Code.",
-        "offline": "Нет связи с адаптером. Откройте окно VS Code в WSL с нужным проектом.",
-        "busy": "Адаптер сейчас занят.",
-        "stale": "Диалог недоступен. Проверьте его состояние в VS Code.",
-        "rejected": "Адаптер отклонил проверку. После обновления выполните Developer: Reload Window в VS Code.",
-        "ambiguous": "Подходят несколько окон VS Code. Выберите диалог в нужном окне.",
-    }.get(state, "Загрузка не подтверждена. Проверьте очередь перед повторной отправкой.") + (
-        "\n\nСообщение уже в очереди. В течение 10 минут я проверю подключение и загружу диалог автоматически."
-        if waiting else "")
+    message = {
+        "resumed": tr("Диалог загружен в Codex.", "Chat loaded in Codex."),
+        "active": tr("Задача выполняется.", "Task in progress."),
+        "idle": tr("Диалог уже загружен в Codex.", "Chat already loaded in Codex."),
+        "cold": tr("После запуска адаптер ещё не видит проект. Откройте любой диалог Codex этого проекта в VS Code.",
+                   "The bridge hasn't seen this project yet. Open any Codex chat for this project in VS Code."),
+        "project": tr("Откройте любой диалог Codex из нужного проекта в VS Code.",
+                      "Open any Codex chat for the target project in VS Code."),
+        "offline": tr("Нет связи с адаптером. Откройте окно VS Code в WSL с нужным проектом.",
+                      "The bridge is offline. Open the project in a VS Code window in WSL."),
+        "busy": tr("Адаптер сейчас занят.", "The bridge is busy."),
+        "stale": tr("Диалог недоступен. Проверьте его состояние в VS Code.",
+                    "Chat unavailable. Check its status in VS Code."),
+        "rejected": tr("Адаптер отклонил проверку. После обновления выполните Developer: Reload Window в VS Code.",
+                       "The bridge rejected the check. After updating, run Developer: Reload Window in VS Code."),
+        "ambiguous": tr("Подходят несколько окон VS Code. Выберите диалог в нужном окне.",
+                        "Several VS Code windows match. Select the chat in the correct window."),
+    }.get(state, tr("Загрузка не подтверждена. Проверьте очередь перед повторной отправкой.",
+                    "Could not confirm loading. Check the queue before resending."))
+    if waiting:
+        message += tr(
+            "\n\nСообщение уже в очереди. В течение 10 минут я проверю подключение и загружу диалог автоматически.",
+            "\n\nYour message is already queued. I'll check the connection for 10 minutes and load the chat automatically.")
+    return message
+
+
+_HEADINGS = {
+    "**💬 Ход работы**": "**💬 Progress**",
+    "**✅ Ответ**": "**✅ Answer**",
+    "**✍️ Промежуточный ответ**": "**✍️ Partial answer**",
+    "🟠 **Вопрос от Codex**": "🟠 **Question from Codex**",
+    "**📋 План**": "**📋 Plan**",
+    "**💡 Сводка**": "**💡 Summary**",
+    "**❓ Вопрос Codex**": "**❓ Question from Codex**",
+}
 
 
 def dialog_message(row, body):
     """Keep the original event fingerprint independent of Telegram presentation."""
     heading, separator, text = body.partition("\n\n")
-    if not separator or heading not in (
-            "**💬 Ход работы**", "**✅ Ответ**", "**✍️ Промежуточный ответ**", "🟠 **Вопрос от Codex**"):
+    if not separator or heading not in _HEADINGS:
         return body
+    translated = tr(heading, _HEADINGS[heading])
+    if heading in ("**📋 План**", "**💡 Сводка**", "**❓ Вопрос Codex**"):
+        return translated + separator + text
     name = row["title"].partition(" · ")[2] or row["title"]
-    return f"{heading}\n> {literal(shorten(name, 70))}\n\n{text}"
+    return f"{translated}\n> {literal(shorten(name, 70))}\n\n{text}"
 
 
 def history(row, recent, limit=6000):
@@ -115,4 +162,4 @@ def history(row, recent, limit=6000):
             break
         messages.append(message)
         limit -= len(message) + 2
-    return "\n\n".join(reversed(messages)) or "Ответов пока нет."
+    return "\n\n".join(reversed(messages)) or tr("Ответов пока нет.", "No answers yet.")

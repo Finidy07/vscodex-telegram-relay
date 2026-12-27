@@ -6,6 +6,8 @@ import re
 import sqlite3
 import time
 
+from i18n import tr
+
 
 PAGE_SIZE = 10
 
@@ -22,7 +24,7 @@ def safe(text):
 
 
 def name(row):
-    title = row.get("name") or "Диалог " + row["id"][-6:]
+    title = row.get("name") or tr("Диалог ", "Chat ") + row["id"][-6:]
     directory = Path(row.get("cwd") or "").name
     return safe(" · ".join(filter(None, (directory, " ".join(title.split())))))[:82]
 

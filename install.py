@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent
 DEST = Path.home() / ".local/share" / settings.APP
 UNIT = settings.APP + ".service"
 SYSTEMD = Path.home() / ".config/systemd/user"
-FILES = ("bot.py", "codex_link.py", "configure.py", "formatting.py", "limits.py",
+FILES = ("bot.py", "codex_link.py", "configure.py", "i18n.py", "formatting.py", "limits.py",
          "new_dialog.py", "questions.py", "settings.py", "storage.py", "telegram_api.py",
          "ui.py", "vscode-bridge")
 

@@ -1,9 +1,11 @@
 """Codex quota snapshots. Store only window details keyed by limitId and slot."""
 
 from datetime import datetime, timezone
+from i18n import tr
 
 DISPLAY_TZ = timezone.utc
-_SLOTS = {"primary": "Основное", "secondary": "Дополнительное"}
+_SLOTS = {"primary": ("Основное окно", "Primary window"),
+          "secondary": ("Дополнительное окно", "Secondary window")}
 
 
 def _buckets(response):
@@ -47,19 +49,19 @@ def _window(raw, old):
 def _label(slot, window):
     minutes = window["minutes"]
     if not minutes:
-        return _SLOTS[slot] + " окно"
+        return tr(*_SLOTS[slot])
     if minutes % 1440 == 0:
-        return f"{minutes // 1440} дн."
+        return f"{minutes // 1440}" + tr(" дн.", "d")
     if minutes % 60 == 0:
-        return f"{minutes // 60} ч"
-    return f"{minutes} мин"
+        return f"{minutes // 60}" + tr(" ч", "h")
+    return f"{minutes}" + tr(" мин", " min")
 
 
 def _reset(window):
     if window["reset"] is None:
-        return "время сброса неизвестно"
+        return tr("время сброса неизвестно", "reset time unknown")
     date = datetime.fromtimestamp(window["reset"], DISPLAY_TZ)
-    return f"сброс {date:%d.%m %H:%M %Z}"
+    return tr(f"сброс {date:%d.%m %H:%M %Z}", f"resets {date:%Y-%m-%d %H:%M %Z}")
 
 
 def _name(key):
@@ -87,12 +89,14 @@ def update(previous: dict, response: dict, now: int) -> tuple[dict, list[str]]:
                 continue
             title = f"{_name(key)} · {_label(slot, current)}"
             if after > before:
-                text = f"🟢 {title}\nЛимит восстановился · {before}% → {after}%"
+                change = tr("Лимит восстановился", "Quota restored")
+                text = f"🟢 {title}\n{change} · {before}% → {after}%"
             elif old["reset"] and old["reset"] <= now and current["reset"] != old["reset"]:
-                text = f"🔄 {title}\nНовое окно · осталось {after}%"
+                change = tr("Новое окно · осталось {}%", "New window · {}% remaining").format(after)
+                text = f"🔄 {title}\n{change}"
             else:
                 levels = " → ".join(f"{n}%" for n in range(before, after - 1, -1))
-                text = f"📉 {title}\nОстаток · {levels}"
+                text = f"📉 {title}\n" + tr("Остаток", "Remaining") + f" · {levels}"
             reset = _reset(current)
             messages.append(f"{text}\n{reset[0].upper()}{reset[1:]}")
     return state, messages
@@ -101,7 +105,7 @@ def update(previous: dict, response: dict, now: int) -> tuple[dict, list[str]]:
 def render(state: dict) -> str:
     """Format the last observed values without predicting resets."""
     if not state:
-        return "Лимиты пока неизвестны."
+        return tr("Лимиты пока неизвестны.", "Limits are not available yet.")
     sections = []
     for key in sorted(state, key=lambda k: (k != "codex", k)):
         lines = [_name(key)]
@@ -110,7 +114,7 @@ def render(state: dict) -> str:
             if window:
                 lines.append(f"{_label(slot, window)} · {window['remaining']}% · {_reset(window)}")
         sections.append("\n".join(lines))
-    return "📊 Остаток лимитов\n\n" + "\n\n".join(sections)
+    return tr("📊 Остаток лимитов\n\n", "📊 Remaining quota\n\n") + "\n\n".join(sections)
 
 
 def bars(state, compact=False):
@@ -125,7 +129,8 @@ def bars(state, compact=False):
             percent = window["remaining"]
             fill = min(9, max(1, round(percent / 10))) if 0 < percent < 100 else percent // 10
             bar = "▰" * fill + "▱" * (10 - fill)
-            title = {10080: "Неделя", 300: "Пять часов"}.get(window["minutes"], _label(slot, window))
+            title = {10080: tr("Неделя", "Week"), 300: tr("Пять часов", "Five hours")}.get(
+                window["minutes"], _label(slot, window))
             if key != "codex":
                 title = literal(_name(key)) + " · " + title
             line = f"**{title}**   ·   **{percent}%**\n`{bar}`"
@@ -133,4 +138,4 @@ def bars(state, compact=False):
                 reset = _reset(window)
                 line += "\n" + reset[0].upper() + reset[1:]
             sections.append(line)
-    return "\n\n".join(sections) or "Данные о лимитах пока недоступны."
+    return "\n\n".join(sections) or tr("Данные о лимитах пока недоступны.", "Usage data is not available yet.")
